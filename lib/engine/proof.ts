@@ -30,6 +30,13 @@ export function runChecks(S: State): Check[] {
   }
   out.push({ title: 'Each borrower’s schedule agrees with the ledger', detail: 'Unpaid amount on the installment schedule equals the borrower’s loan balance, for every borrower.', pass: bad === 0, value: S.borrowers.length - bad + ' / ' + S.borrowers.length });
 
+  const negative = S.borrowers.filter(b => L.balance('2000', b.id) > 0).length;
+  out.push({ title: 'No borrower’s credit is below zero', detail: 'Credit is money the borrower has paid ahead. Using money that was later taken back would show here.', pass: negative === 0, value: negative ? negative + ' below zero' : 'none' });
+
+  const torn = S.insts.filter(i => i.amount !== i.principal + i.interest + i.fee + i.lateFee || i.paid < 0 || i.paid > i.amount
+    || i.paid !== i.parts.reduce((s, p) => s + p.amt, 0) || Math.min(i.principal, i.interest, i.fee, i.lateFee) < 0).length;
+  out.push({ title: 'Every installment adds up', detail: 'Each amount equals its principal, interest, charges and late fee, and what is marked paid equals the payments recorded against it.', pass: torn === 0, value: torn ? torn + ' do not add up' : S.insts.length + ' / ' + S.insts.length });
+
   const clr = CLEARING.reduce((s, a) => s + L.balance(a), 0);
   let unsettled = 0;
   for (const b of S.batches.values()) if (!b.settled) unsettled += b.gross - b.clawback;
@@ -108,7 +115,7 @@ export function traceChecks(S: State): Check[] {
   const byId = new Map(E.map(e => [e.id, e]));
 
   const known = new Set<string>([
-    ...S.loans.map(l => l.id), ...S.txns.keys(), ...S.batches.keys(), ...S.insts.map(i => i.id), ...S.exById.keys(),
+    ...S.loans.map(l => l.id), ...S.txns.keys(), ...S.batches.keys(), ...S.insts.map(i => i.id), ...S.retiredInstIds, ...S.exById.keys(),
     ...S.rawById.keys(), ...S.bankById.keys(), ...E.map(e => e.id),
   ]);
   const loose = E.filter(e => !e.src.length || e.src.some(id => !known.has(id))).length;
@@ -162,12 +169,13 @@ export function traceChecks(S: State): Check[] {
 
   const decidedBy = new Map<string, string>();
   for (const ex of S.exceptions) if (ex.resolution?.je) decidedBy.set(ex.resolution.je, ex.resolution.by);
+  for (const ev of S.servicing) for (const je of ev.entries) decidedBy.set(je, ev.by);
   const ops = E.filter(e => e.actor.startsWith('ops'));
   const anon = ops.filter(e => decidedBy.get(e.id) !== e.actor).length;
   const reasons = S.exceptions.filter(e => e.resolution?.reason || e.claim?.reason).length;
   out.push({
     title: 'Every staff decision is attributed',
-    detail: ops.length + ' entries posted by staff, each tied to the review item it settled and the person who decided it. ' + reasons + ' decision' + (reasons === 1 ? ' carries' : 's carry') + ' the staff member’s own reason.',
+    detail: ops.length + ' entries posted by staff, each tied to the review item or loan change it came from and the person who decided it. ' + (reasons + S.servicing.length) + ' decision' + (reasons + S.servicing.length === 1 ? ' carries' : 's carry') + ' the staff member’s own reason.',
     pass: anon === 0, value: anon ? anon + ' unattributed' : ops.length + ' / ' + ops.length,
   });
 
@@ -256,6 +264,8 @@ export function stateCoverage(S: State): StateRow[] {
       const rs = t.entries.map(id => byId.get(id)?.reason);
       return { id: t.tid, tid: t.tid, ok: rs.includes('REFUND_DUE') && (t.state === 'refund_due' || rs.includes('REFUND_PAID')) };
     }));
+  row('conflict', 'Channel contradicted itself', 'Nothing is posted from the conflicting message and the earlier record stands. A reversal that arrives before its payment is applied when the payment does.',
+    exs('status_conflict').map(e => ({ id: e.id, tid: e.tid, ok: e.resolution?.action === 'auto' || !E.some(x => x.src.includes(e.key)) })));
   row('report', 'Borrower reported a missing payment', 'Linked to the payment it names, or traced with the channel; the borrower sees the outcome.',
     S.reports.map(r => ({ id: r.id, tid: r.tid, ok: !!r.finding })));
   return rows;

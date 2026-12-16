@@ -1,20 +1,21 @@
 import Link from 'next/link';
 import { approveApp, declineApp } from '@/app/console/people-actions';
-import { AddBorrowerForm, AddStaffForm, IssueLoanForm, ResetPinForm } from '@/components/PeopleForms';
+import { AddBorrowerForm, IssueLoanForm, ResetPinForm } from '@/components/PeopleForms';
 import SubmitButton from '@/components/SubmitButton';
 import { Pill } from '@/components/ui';
 import { affordability, listApplications } from '@/lib/db/applications';
-import { listStaff } from '@/lib/db/people';
 import type { Loaded } from '@/lib/db/store';
+import { nominalRates } from '@/lib/loans/calculate';
+import { listProducts } from '@/lib/loans/products';
+import { openFlash } from '@/lib/security/flash';
 import { CH, borrowerSummary, fmtDate, fmtRs, iso, maskPhone } from '@/lib/engine';
 
 type SP = Record<string, string | string[] | undefined>;
 
 export default async function People({ L, sp }: { L: Loaded; sp: SP }) {
   const { S, book, conn } = L;
-  const staff = await listStaff(conn);
   const apps = await listApplications(conn, book.id, 'pending');
-  const one = (v: string | string[] | undefined) => (typeof v === 'string' ? v.slice(0, 300) : '');
+  const products = (await listProducts(conn)).filter(x => x.active);
   const focus = typeof sp.b === 'string' ? sp.b : '';
   const rows = S.borrowers.map(b => {
     const sum = borrowerSummary(S, b.id);
@@ -26,11 +27,11 @@ export default async function People({ L, sp }: { L: Loaded; sp: SP }) {
 
   return (
     <>
-      {sp.empty === '1' && <div className="done" role="status">No borrowers yet. Add the first one below.</div>}
-      {one(sp.done) && <div className="done" role="status">{one(sp.done)}</div>}
-      {one(sp.err) && <div className="done crit" role="alert">{one(sp.err)}</div>}
+      {sp.empty === '1' && <div className="banner" role="status">No borrowers yet. Add the first one below.</div>}
+      {openFlash(sp.done) && <div className="banner" role="status">{openFlash(sp.done)}</div>}
+      {openFlash(sp.err) && <div className="banner crit" role="alert">{openFlash(sp.err)}</div>}
       <section className="panel" id="applications">
-        <h3>Applications ({apps.length})</h3>
+        <h2>Loan applications ({apps.length})</h2>
         {apps.length ? (
           <div className="app-list">
             {apps.map(a => {
@@ -59,10 +60,17 @@ export default async function People({ L, sp }: { L: Loaded; sp: SP }) {
                     <input type="hidden" name="appId" value={a.id} />
                     <label className="small">Principal <input name="principal" inputMode="numeric" defaultValue={rs} size={7} /></label>
                     <label className="small">Charge <input name="fee" inputMode="numeric" defaultValue={Math.round(rs * 0.2 / 100) * 100} size={6} /></label>
-                    <label className="small">Weeks <input name="n" inputMode="numeric" defaultValue={a.weeks} size={3} /></label>
+                    <label className="small">Installments <input name="n" inputMode="numeric" defaultValue={a.weeks} size={3} /></label>
+                    {products.length > 0 && (
+                      <label className="small">Terms <select name="productId" defaultValue="">
+                        <option value="">Service charge only, weekly</option>
+                        {products.map(x => <option key={x.id} value={x.id}>{x.name} · {nominalRates(x.terms.annualBps).annual}% {x.terms.frequency}</option>)}
+                      </select></label>
+                    )}
                     <label className="small">First due <input name="firstDue" type="date" defaultValue={iso(S.today + 7)} min={iso(S.today + 1)} max={iso(S.today + 60)} /></label>
                     <SubmitButton>Approve</SubmitButton>
                   </form>
+                  {products.length > 0 && <p className="muted small">With a product, its limits apply: the charge can’t be above the product’s, and installments follow its frequency. The affordability guide above assumes a weekly 20% charge.</p>}
                   <form action={declineApp} className="inline-form">
                     <input type="hidden" name="bookId" value={book.id} />
                     <input type="hidden" name="appId" value={a.id} />
@@ -72,10 +80,10 @@ export default async function People({ L, sp }: { L: Loaded; sp: SP }) {
               );
             })}
           </div>
-        ) : <p className="muted">No applications waiting. Applicants apply at <Link href="/apply">/apply</Link>.</p>}
+        ) : <p className="muted">No applications waiting. New ones arrive from the <Link href="/apply">Apply for a Loan</Link> page.</p>}
       </section>
       <section className="panel mt">
-        <div className="row"><h3>Borrowers ({S.borrowers.length})</h3><a href="#add-borrower" className="btn sm ghost">Add borrower</a></div>
+        <h2>All borrowers ({S.borrowers.length})</h2>
         {rows.length ? (
           <div className="tbl-wrap">
             <table>
@@ -87,12 +95,12 @@ export default async function People({ L, sp }: { L: Loaded; sp: SP }) {
                     <td>{b.name}{b.work && <><br /><span className="muted">{b.work}{b.city ? ', ' + b.city : ''}</span></>}</td>
                     <td className="mono nw">{maskPhone(b.phone)}</td>
                     <td className="nw">{CH[b.ch].name}</td>
-                    <td className="nw">{sum.loan ? <>{sum.loan.id} · {fmtRs(sum.loan.total)}<br /><span className="muted">{sum.loan.n} weeks from {fmtDate(sum.loan.start)}</span></> : <span className="muted">No loan</span>}</td>
+                    <td className="nw">{sum.loan ? <>{sum.loan.id} · {fmtRs(sum.loan.total)}<br /><span className="muted">{sum.loan.n} {sum.loan.terms?.frequency === 'monthly' ? 'months' : 'weeks'} from {fmtDate(sum.loan.start)}</span></> : <span className="muted">No loan</span>}</td>
                     <td className="n">{sum.loan ? fmtRs(sum.owed) : '—'}</td>
                     <td className="n">{rate === null ? '—' : rate + '%'}</td>
                     <td className="nw">{sum.overdue.length ? <Pill cls="crit" icon="!">{sum.overdue.length} overdue</Pill> : sum.next ? fmtDate(sum.next.due) : '—'}</td>
                     <td className="n">{open ? <Link href="/console?tab=queue">{open}</Link> : 0}</td>
-                    <td className="nw"><Link href={'/borrower/' + b.id}>App view</Link></td>
+                    <td className="nw"><Link href={'/borrower/' + b.id}>View account</Link></td>
                   </tr>
                 ))}
               </tbody>
@@ -103,29 +111,25 @@ export default async function People({ L, sp }: { L: Loaded; sp: SP }) {
 
       <div className="p-grid">
         <section className="panel" id="add-borrower">
-          <h3>Add a borrower</h3>
+          <h2>Add a borrower</h2>
           <AddBorrowerForm bookId={book.id} />
         </section>
         <section className="panel" id="issue-loan">
-          <h3>Issue a loan</h3>
+          <h2>Issue a service-charge loan</h2>
+          <p className="muted small">The original flat-charge loan. For a loan with interest, use <Link href="/loans?tab=issue">Loans › Issue a Loan</Link>.</p>
           <IssueLoanForm bookId={book.id} borrowers={noLoan} today={S.today} />
         </section>
       </div>
 
       {S.borrowers.length > 0 && (
         <section className="panel mt">
-          <h3>Reset a PIN</h3>
+          <h2>Reset a PIN</h2>
           <div className="pin-list">
             {S.borrowers.map(b => <div key={b.id} className="pin-row"><span><b className="mono">{b.id}</b> {b.name}</span><ResetPinForm bookId={book.id} bid={b.id} /></div>)}
           </div>
         </section>
       )}
 
-      <section className="panel mt">
-        <h3>Staff</h3>
-        <ul className="plain">{staff.map(s => <li key={s.id}><b>{s.name}</b> <span className="muted mono">{s.username}</span></li>)}</ul>
-        <AddStaffForm />
-      </section>
     </>
   );
 }

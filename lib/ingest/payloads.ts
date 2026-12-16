@@ -2,9 +2,10 @@
 // (transaction ID, status, timestamp) to build the idempotency key. Full validation happens in the
 // engine's adapters, so a malformed payload is still stored as received and then quarantined.
 import type { PayCh, PayStatus, RawEvent } from '@/lib/engine';
-import { CH, amtStr, parseStamp, stamp } from '@/lib/engine';
+import { CH, amtStr, normalize, parseStamp, stamp } from '@/lib/engine';
 
-export const SLUG_TO_CH: Record<string, PayCh> = { easypaisa: 'EP', jazzcash: 'JC', agent: 'CA', raast: 'RA' };
+// No prototype: a URL segment such as "constructor" or "__proto__" must not look like a channel.
+export const SLUG_TO_CH: Record<string, PayCh> = Object.freeze(Object.assign(Object.create(null) as Record<string, PayCh>, { easypaisa: 'EP', jazzcash: 'JC', agent: 'CA', raast: 'RA' }));
 
 export interface PaymentSpec {
   ch: PayCh; tid: string; amount: number; phone: string | null; name: string; ref: string;
@@ -61,8 +62,21 @@ export function describePayload(ch: PayCh, payload: Record<string, unknown>, rec
   return { tid: tid || 'UNKNOWN', status: status || 'invalid', key, day: t ? t.day : recv.day, min: t ? t.min : recv.min, stamped: !!t };
 }
 
+/** Whether a payload passes the same validation the engine applies. */
+export function isValidPayload(ch: PayCh, payload: Record<string, unknown>): boolean {
+  try {
+    normalize({ id: 'check', src: '', ch, day: 0, min: 0, tid: '', key: '', payload });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A stored raw event for a live book (id and ord are assigned when it is written). */
 export function rawEventFor(ch: PayCh, payload: Record<string, unknown>, recv: { day: number; min: number }): Omit<RawEvent, 'id' | 'ord'> {
   const d = describePayload(ch, payload, recv);
-  return { src: CH[ch].src, ch, day: d.day, min: d.min, tid: d.tid, key: d.key, payload, recvDay: recv.day, recvMin: recv.min };
+  // A payload that fails validation must not claim its transaction's key: the channel's corrected resend would
+  // then be ignored as a repeat, and the money would never be posted.
+  const key = isValidPayload(ch, payload) ? d.key : ch + ':invalid:' + fnv(JSON.stringify(payload));
+  return { src: CH[ch].src, ch, day: d.day, min: d.min, tid: d.tid, key, payload, recvDay: recv.day, recvMin: recv.min };
 }

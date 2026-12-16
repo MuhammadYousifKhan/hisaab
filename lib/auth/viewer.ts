@@ -3,17 +3,25 @@ import 'server-only';
 // public endpoints, so each one checks the session itself rather than trusting the page that rendered the form.
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
+import { cache } from 'react';
 import { getConn } from '@/lib/db/client';
+import { sessionCurrent } from '@/lib/db/people';
 import { currentBook, getBook, loadState, type Book, type Loaded } from '@/lib/db/store';
 import { SESSION_COOKIE, signSession, verifySession, type Session } from './session';
+import { safeNext } from './redirect';
 
 export type OpsSession = Extract<Session, { role: 'ops' }>;
 
 const secure = process.env.NODE_ENV === 'production';
 
-export async function getSession(): Promise<Session | null> {
-  return verifySession((await cookies()).get(SESSION_COOKIE)?.value);
-}
+/**
+ * The signed-in viewer. A good signature isn't enough: the account must still be active, with the same password or
+ * PIN it signed in with. Checked once per render.
+ */
+export const getSession = cache(async (): Promise<Session | null> => {
+  const s = verifySession((await cookies()).get(SESSION_COOKIE)?.value);
+  return s && (await sessionCurrent(await getConn(), s)) ? s : null;
+});
 
 export async function setSession(s: Session): Promise<void> {
   (await cookies()).set(SESSION_COOKIE, signSession(s), { httpOnly: true, sameSite: 'lax', secure, path: '/', expires: new Date(s.exp) });
@@ -38,7 +46,6 @@ export async function loadView(session?: Session | null): Promise<Loaded> {
   return loadState();
 }
 
-const safeNext = (next?: string) => (next && next.startsWith('/') && !next.startsWith('//') ? next : '/');
 
 /** For pages and actions that only lender staff may use. */
 export async function requireOps(next?: string): Promise<OpsSession> {

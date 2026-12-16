@@ -14,8 +14,17 @@ import type { PayCh } from '@/lib/engine';
 import { ingestBank, ingestPayments } from '@/lib/ingest/ingest';
 import { paymentPayload, reversalPayload } from '@/lib/ingest/payloads';
 import { runSandbox, type SandboxResult } from '@/lib/sandbox';
+import { sealFlash } from '@/lib/security/flash';
+import { simulatorEnabled } from '@/lib/security/settings';
 
 export type SimState = { ok?: string; error?: string; payload?: string };
+
+/** Staff only, and only where the simulator is allowed. Server actions can be called without their page. */
+async function requireSimulator() {
+  const staff = await requireOps('/simulate');
+  if (!simulatorEnabled()) redirect('/simulate');
+  return staff;
+}
 
 const Send = z.object({
   ch: z.enum(['EP', 'JC', 'CA', 'RA']),
@@ -31,7 +40,7 @@ const Send = z.object({
 const newTid = (ch: PayCh) => ch + (ch === 'CA' ? String(randomInt(100000, 999999)) : String(randomInt(10000000, 99999999)));
 
 export async function simSend(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const p = Send.safeParse(Object.fromEntries(fd));
   if (!p.success) return { error: p.error.issues[0]?.message ?? 'Check the form.' };
   const conn = await getConn();
@@ -62,7 +71,7 @@ export async function simSend(_prev: SimState, fd: FormData): Promise<SimState> 
 }
 
 export async function simReverse(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const p = z.object({ tid: z.string().min(4).max(40), reason: z.string().trim().min(2).max(80) }).safeParse(Object.fromEntries(fd));
   if (!p.success) return { error: 'Choose a payment and give a reason.' };
   const conn = await getConn();
@@ -79,7 +88,7 @@ export async function simReverse(_prev: SimState, fd: FormData): Promise<SimStat
 }
 
 export async function simSettle(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const p = z.object({ batch: z.string().min(5).max(60), short: z.coerce.number().min(-100000).max(100000).default(0) }).safeParse(Object.fromEntries(fd));
   if (!p.success) return { error: 'Choose a batch.' };
   const conn = await getConn();
@@ -97,11 +106,11 @@ export async function simSettle(_prev: SimState, fd: FormData): Promise<SimState
   const { results } = await ingestBank([{ day, min, amount, ref: b.id, narration: CH[b.ch].name.toUpperCase() + ' SETTLEMENT ' + b.id.slice(8, 18), key: 'sim:settle:' + b.id, source: 'Simulator (bank)' }], conn);
   revalidatePath('/', 'layout');
   // The batch row disappears once it settles, so the confirmation travels in the address instead of component state.
-  redirect('/simulate?ok=' + encodeURIComponent(b.id + ' paid out ' + (amount / 100).toLocaleString('en-US') + (p.data.short ? ' (' + p.data.short + ' ' + (p.data.short > 0 ? 'short' : 'over') + ')' : '') + (results[0].duplicate ? ', already on file' : '') + '.'));
+  redirect('/simulate?ok=' + sealFlash(b.id + ' paid out ' + (amount / 100).toLocaleString('en-US') + (p.data.short ? ' (' + p.data.short + ' ' + (p.data.short > 0 ? 'short' : 'over') + ')' : '') + (results[0].duplicate ? ', already on file' : '') + '.'));
 }
 
 export async function simAdvance(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const days = Number(fd.get('days') ?? 1);
   const conn = await getConn();
   const book = await currentBook(conn);
@@ -114,7 +123,7 @@ export type SandboxState = { error?: string; result?: SandboxResult };
 
 /** Run the whole sandbox scenario: every exceptional state, through the real intake, then checked. */
 export async function simSandbox(): Promise<SandboxState> {
-  const s = await requireOps('/simulate');
+  const s = await requireSimulator();
   try {
     const result = await runSandbox(await getConn(), actorName(s));
     revalidatePath('/', 'layout');
@@ -126,7 +135,7 @@ export async function simSandbox(): Promise<SandboxState> {
 
 /** A channel sends a payment it already sent (a webhook retry). */
 export async function simRepeat(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const id = String(fd.get('raw') ?? '');
   const conn = await getConn();
   const L = await loadState({ conn });
@@ -139,7 +148,7 @@ export async function simRepeat(_prev: SimState, fd: FormData): Promise<SimState
 
 /** A channel sends a payload that fails validation. */
 export async function simBroken(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const ch = (['EP', 'JC', 'CA', 'RA'] as const).find(c => c === fd.get('ch')) ?? 'JC';
   const book = await currentBook(await getConn());
   const { day, min } = clockFor(book);
@@ -152,7 +161,7 @@ export async function simBroken(_prev: SimState, fd: FormData): Promise<SimState
 
 /** Money reaches the bank with no channel record (e.g. a cash deposit at a branch). */
 export async function simDeposit(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const p = z.object({ amount: z.coerce.number().positive('Enter an amount').max(1_000_000), narration: z.string().trim().min(2, 'Enter the bank narration').max(120) }).safeParse(Object.fromEntries(fd));
   if (!p.success) return { error: p.error.issues[0]?.message ?? 'Check the form.' };
   const book = await currentBook(await getConn());
@@ -164,7 +173,7 @@ export async function simDeposit(_prev: SimState, fd: FormData): Promise<SimStat
 
 /** A channel pays back (part of) a shortfall it was claimed for. The bank line quotes CLAIM-<batch> and is matched to the claim. */
 export async function simClaimPaid(_prev: SimState, fd: FormData): Promise<SimState> {
-  await requireOps('/simulate');
+  await requireSimulator();
   const p = z.object({ batch: z.string().min(5).max(60), amount: z.coerce.number().positive('Enter an amount').max(1_000_000) }).safeParse(Object.fromEntries(fd));
   if (!p.success) return { error: p.error.issues[0]?.message ?? 'Choose a claim.' };
   const conn = await getConn();

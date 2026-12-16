@@ -38,6 +38,7 @@ export const KIND_LABEL: Record<ExKind, string> = {
   settlement_over: 'Settlement more than expected',
   borrower_report: 'Borrower says a payment is missing',
   refund_payable: 'Refund to pay out',
+  status_conflict: 'Channel sent conflicting messages',
 };
 export const KCODE: Partial<Record<ExKind, string>> = { orphan_payment: 'ORP', reference_conflict: 'REF', possible_duplicate: 'DUP', unexpected_deposit: 'UNX', refund_payable: 'PAY' };
 
@@ -53,6 +54,10 @@ export const REASON_LABEL: Record<string, string> = {
   CREDIT_APPLIED: 'Credit used', CHANNEL_REVERSAL: 'Channel reversal', SUSPENSE_APPLIED: 'Held payment applied', REFUND_DUE: 'Refund due',
   SUSPENSE_RECEIPT: 'Held for review', SETTLEMENT: 'Settlement', SETTLEMENT_SHORT: 'Short settlement', SETTLEMENT_OVER: 'Over settlement', FEE_ACCEPTED: 'Fee accepted',
   CLAIM_RECOVERED: 'Claim recovered', CHANNEL_RETURN_DUE: 'Owed back to channel', REFUND_PAID: 'Refund paid',
+  EARLY_REPAYMENT: 'Early repayment', LATE_FEE: 'Late fee', CHARGE_WAIVED: 'Charge waived', INTEREST_REBATE: 'Interest rebate',
+  INTEREST_REINSTATED: 'Interest reinstated', RESTRUCTURE_INTEREST: 'Plan changed', CREDIT_REFUND_DUE: 'Credit refund due',
+  CREDIT_REFUND_CANCELLED: 'Credit refund cancelled', CREDIT_UNAPPLIED: 'Credit taken back', CREDIT_SHORTFALL_DUE: 'Refunded money due back',
+  REFUND_CANCELLED: 'Refund cancelled',
 };
 
 export const SYS = 'system: matcher';

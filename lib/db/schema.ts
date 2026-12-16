@@ -1,6 +1,6 @@
 // Drizzle table definitions. The DDL below (with triggers) is the source of truth for the database;
 // these definitions mirror it for typed queries.
-import { bigint, integer, jsonb, pgTable, primaryKey, serial, text, timestamp } from 'drizzle-orm/pg-core';
+import { bigint, boolean, integer, jsonb, pgTable, primaryKey, serial, text, timestamp } from 'drizzle-orm/pg-core';
 
 /**
  * A book is one ledger. It starts empty and follows the real clock (plus any simulator offset).
@@ -40,6 +40,7 @@ export const borrowers = pgTable('borrowers', {
 
 /** Loans issued by staff. Append-only; one loan per borrower. */
 export const loans = pgTable('loans', {
+  terms: jsonb('terms').$type<import('@/lib/loans/calculate').LoanTerms>(),
   bookId: integer('book_id').notNull(),
   id: text('id').notNull(),
   ord: bigint('ord', { mode: 'number' }).notNull(),
@@ -127,6 +128,9 @@ export const staff = pgTable('staff', {
   username: text('username').notNull().unique(),
   name: text('name').notNull(),
   passHash: text('pass_hash').notNull(),
+  /** Raised on every password change, which ends sessions signed with an older one. */
+  passVersion: integer('pass_version').notNull().default(0),
+  disabled: boolean('disabled').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -137,6 +141,10 @@ export const borrowerLogins = pgTable('borrower_logins', {
   pinHash: text('pin_hash').notNull(),
   failed: integer('failed').notNull().default(0),
   lockedUntil: timestamp('locked_until', { withTimezone: true }),
+  /** Locks since the last good sign-in; each one lasts twice as long. */
+  lockCount: integer('lock_count').notNull().default(0),
+  /** Raised when staff reset the PIN, which ends sessions signed in with the old one. */
+  pinVersion: integer('pin_version').notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [primaryKey({ columns: [t.bookId, t.borrowerId] })]);
 
@@ -168,8 +176,14 @@ export const applications = pgTable('applications', {
 export const schema = { books, accounts, borrowers, loans, rawEvents, bankLines, actions, journalEntries, journalLines, staff, borrowerLogins, applications };
 
 export const APPEND_ONLY = ['raw_events', 'bank_lines', 'actions', 'journal_entries', 'journal_lines', 'borrowers', 'loans'];
+/** Logs kept the same way, outside the ledger. */
+const LOGS = ['reminder_consent_log', 'collection_notes'];
 
 export const DDL = `
+CREATE TABLE IF NOT EXISTS auth_limits (key text PRIMARY KEY, attempts integer NOT NULL, until timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS loan_products (id serial PRIMARY KEY, name text NOT NULL, terms jsonb NOT NULL, active boolean NOT NULL DEFAULT true, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS reminder_preferences (book_id integer NOT NULL, borrower_id text NOT NULL, channel text NOT NULL CHECK(channel IN ('sms','whatsapp','off')), consent text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(book_id, borrower_id));
+CREATE TABLE IF NOT EXISTS reminder_deliveries (key text PRIMARY KEY, book_id integer NOT NULL, borrower_id text NOT NULL, channel text NOT NULL, status text NOT NULL, provider_id text, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS books (id serial PRIMARY KEY, seed integer NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 ALTER TABLE books ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'live';
 ALTER TABLE books ADD COLUMN IF NOT EXISTS next_ord bigint NOT NULL DEFAULT 0;
@@ -208,6 +222,7 @@ CREATE TABLE IF NOT EXISTS loans (
   n integer NOT NULL CHECK (n BETWEEN 1 AND 104), first_due integer NOT NULL, start_day integer NOT NULL,
   created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (book_id, id), UNIQUE (book_id, borrower_id), FOREIGN KEY (book_id, borrower_id) REFERENCES borrowers(book_id, id));
+ALTER TABLE loans ADD COLUMN IF NOT EXISTS terms jsonb;
 CREATE TABLE IF NOT EXISTS journal_entries (
   book_id integer NOT NULL REFERENCES books(id), id text NOT NULL, day integer NOT NULL, reason text NOT NULL,
   explanation text NOT NULL, actor text NOT NULL, source_ids text[] NOT NULL, reverses text, content_hash text NOT NULL,
@@ -237,6 +252,24 @@ CREATE TABLE IF NOT EXISTS borrower_logins (
   book_id integer NOT NULL REFERENCES books(id), borrower_id text NOT NULL, pin_hash text NOT NULL,
   failed integer NOT NULL DEFAULT 0, locked_until timestamptz, updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (book_id, borrower_id));
+ALTER TABLE borrower_logins ADD COLUMN IF NOT EXISTS lock_count integer NOT NULL DEFAULT 0;
+ALTER TABLE borrower_logins ADD COLUMN IF NOT EXISTS pin_version integer NOT NULL DEFAULT 0;
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS pass_version integer NOT NULL DEFAULT 0;
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS disabled boolean NOT NULL DEFAULT false;
+
+-- Loan products: a new version replaces the old one; issued loans keep the terms copied into them.
+ALTER TABLE loan_products ADD COLUMN IF NOT EXISTS config jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE loan_products ADD COLUMN IF NOT EXISTS version integer NOT NULL DEFAULT 1;
+ALTER TABLE loan_products ADD COLUMN IF NOT EXISTS replaces integer;
+
+ALTER TABLE reminder_preferences ADD COLUMN IF NOT EXISTS lang text NOT NULL DEFAULT 'en';
+ALTER TABLE reminder_deliveries ADD COLUMN IF NOT EXISTS kind text;
+ALTER TABLE reminder_deliveries ADD COLUMN IF NOT EXISTS body text;
+ALTER TABLE reminder_deliveries ADD COLUMN IF NOT EXISTS error text;
+ALTER TABLE reminder_deliveries ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+-- Every consent change is kept: the preference table holds only the current choice.
+CREATE TABLE IF NOT EXISTS reminder_consent_log (id serial PRIMARY KEY, book_id integer NOT NULL, borrower_id text NOT NULL, channel text NOT NULL, lang text NOT NULL, source text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS collection_notes (id serial PRIMARY KEY, book_id integer NOT NULL, borrower_id text NOT NULL, outcome text NOT NULL, note text NOT NULL, promised_day integer, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 
 -- Every journal entry must balance. Checked at COMMIT, after all of the entry's lines are in.
 CREATE OR REPLACE FUNCTION hisaab_entry_balanced() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -260,4 +293,9 @@ BEGIN
 END $$;
 ${APPEND_ONLY.map(t => `DROP TRIGGER IF EXISTS ${t}_append_only ON ${t};
 CREATE TRIGGER ${t}_append_only BEFORE UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION hisaab_append_only();`).join('\n')}
+-- TRUNCATE skips row triggers, so it needs its own.
+${[...APPEND_ONLY, ...LOGS].map(t => `DROP TRIGGER IF EXISTS ${t}_no_truncate ON ${t};
+CREATE TRIGGER ${t}_no_truncate BEFORE TRUNCATE ON ${t} FOR EACH STATEMENT EXECUTE FUNCTION hisaab_append_only();`).join('\n')}
+${LOGS.map(t => `DROP TRIGGER IF EXISTS ${t}_keep ON ${t};
+CREATE TRIGGER ${t}_keep BEFORE UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION hisaab_append_only();`).join('\n')}
 `;

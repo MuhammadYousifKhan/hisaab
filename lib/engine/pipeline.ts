@@ -2,13 +2,16 @@
 // raise typed exceptions, and apply recorded ops decisions and borrower reports.
 // buildLive() is deterministic: the same inputs and actions always produce the same ledger.
 import { normalize } from './adapters';
+import { calculateLoan, spread } from '@/lib/loans/calculate';
+import { addRow, serviceLoan } from '@/lib/loans/service';
+import { openRows } from '@/lib/loans/schedule';
 import { CH, CLR, KCODE, OPS, SYS } from './data';
 import { makeLedger } from './ledger';
 import type {
   Action, AcctCode, BankLine, Batch, Borrower, BorrowerIn, Ch, Entry, EntryParams, ExKind, Exception, Installment, LiveInputs, Loan, LoanIn,
   PayCh, RawEvent, State, Suggest, Txn,
 } from './types';
-import { iso, normPhone } from './util';
+import { fmtRs, iso, normPhone } from './util';
 
 function newState(today: number, raw: RawEvent[], bank: BankLine[]): State {
   return {
@@ -17,6 +20,7 @@ function newState(today: number, raw: RawEvent[], bank: BankLine[]): State {
     seenRaw: new Set(), seenBank: new Set(), ignored: [], quarantined: [], accepted: 0, rawById: new Map(), bankById: new Map(),
     reports: [], cur: 0,
     bById: new Map(), loanById: new Map(), loanByBid: new Map(), phoneIdx: new Map(), nameIdx: new Map(), nameDup: new Set(),
+    servicing: [], retiredInstIds: new Set(), scheduleChanged: false, pendingReversals: new Map(), rawByKey: new Map(),
   };
 }
 /** Phone and name lookups. A name shared by two borrowers is never used for automatic matching. */
@@ -29,14 +33,28 @@ function indexBorrower(S: State, b: Borrower) {
   S.nameIdx.set(nn, b.id);
 }
 
+const blank = { paid: 0, fullDay: null, lateFee: 0, waived: 0 };
+
 /** Weekly schedule for a loan. Whole-rupee installments; the last one takes the remainder. */
-export function scheduleFor(l: Pick<LoanIn, 'id' | 'bid' | 'principal' | 'fee' | 'n' | 'firstDue'>): { loan: Omit<Loan, 'start'>; insts: Installment[] } {
+export function scheduleFor(l: Pick<LoanIn, 'id' | 'bid' | 'principal' | 'fee' | 'n' | 'firstDue' | 'terms'>): { loan: Omit<Loan, 'start' | 'restructures' | 'rescheduledPastDue'>; insts: Installment[] } {
+  if (l.terms) {
+    const q = calculateLoan({ ...l, ...l.terms });
+    return {
+      loan: { id: l.id, bid: l.bid, principal: l.principal, fee: l.fee + q.interest, interest: q.interest, total: q.total, n: l.n, instAmt: q.installment, terms: l.terms },
+      insts: q.rows.map(r => ({ ...blank, id: l.id + '-' + String(r.no).padStart(2, '0'), loanId: l.id, bid: l.bid, no: r.no, due: r.due, amount: r.amount, principal: r.principal, interest: r.interest, fee: r.fee, parts: [] })),
+    };
+  }
   const total = l.principal + l.fee;
   const instAmt = Math.floor(total / l.n / 100) * 100;
+  // Each installment carries an equal share of the service charge; the rest of it is principal.
+  const charge = spread(l.fee, l.n);
+  let carry = 0;
   const insts: Installment[] = [];
   for (let k = 1; k <= l.n; k++) {
     const amount = k < l.n ? instAmt : total - instAmt * (l.n - 1);
-    insts.push({ id: l.id + '-' + String(k).padStart(2, '0'), loanId: l.id, bid: l.bid, no: k, due: l.firstDue + 7 * (k - 1), amount, paid: 0, parts: [], fullDay: null });
+    const fee = Math.min(amount, charge[k - 1] + carry);
+    carry += charge[k - 1] - fee;
+    insts.push({ ...blank, id: l.id + '-' + String(k).padStart(2, '0'), loanId: l.id, bid: l.bid, no: k, due: l.firstDue + 7 * (k - 1), amount, principal: amount - fee, interest: 0, fee, parts: [] });
   }
   return { loan: { id: l.id, bid: l.bid, principal: l.principal, fee: l.fee, total, n: l.n, instAmt }, insts };
 }
@@ -82,7 +100,8 @@ export function buildLive(inp: LiveInputs): State {
       const bor = S.bById.get(it.l.bid);
       if (!bor || S.loanByBid.has(bor.id)) { S.notes.push({ day: it.day, by: 'system', text: 'Loan ' + it.l.id + ' ignored: borrower missing or already has a loan' }); continue; }
       const { loan, insts } = scheduleFor(it.l);
-      const L: Loan = { ...loan, start: it.day };
+      insts.forEach((i, k) => { i.from = k ? insts[k - 1].due : it.day; });
+      const L: Loan = { ...loan, start: it.day, restructures: 0, rescheduledPastDue: 0 };
       S.loans.push(L);
       S.loanById.set(L.id, L);
       S.loanByBid.set(L.bid, L);
@@ -94,6 +113,13 @@ export function buildLive(inp: LiveInputs): State {
     } else if (it.k === 'raw') onRaw(S, it.re);
     else if (it.k === 'bank') onBank(S, it.bl);
     else applyAction(S, it.a);
+    // A plan change adds, drops or moves installments: rebuild the due queue from what is still ahead.
+    if (S.scheduleChanged) {
+      S.scheduleChanged = false;
+      queue.length = 0;
+      queue.push(...S.insts.filter(i => i.due > it.day));
+      dirty = true;
+    }
   }
   flush(S.today);
   S.cur = S.today;
@@ -103,7 +129,7 @@ export function buildLive(inp: LiveInputs): State {
 
 function onDisburse(S: State, L: Loan) {
   S.ledger.post({
-    day: L.start, reason: 'LOAN_DISBURSED', params: { bid: L.bid, loan: L.id, principal: L.principal, fee: L.fee, total: L.total, n: L.n },
+    day: L.start, reason: 'LOAN_DISBURSED', params: { bid: L.bid, loan: L.id, principal: L.principal, fee: L.fee, total: L.total, n: L.n, ...(L.terms ? { interest: L.interest, frequency: L.terms.frequency } : {}) },
     lines: [{ acct: '1200', sub: L.bid, dr: L.total }, { acct: '3000', cr: L.principal }, { acct: '4000', cr: L.fee }], src: [L.id], actor: 'system: loan book',
   });
 }
@@ -118,10 +144,31 @@ function onDue(S: State, i: Installment) {
     if (i.paid >= i.amount) i.fullDay = i.due;
   }
 }
+/** Something a channel said that contradicts what it said before. Nothing is posted; staff are told. */
+function conflict(S: State, o: { id: string; tid: string; ch: Ch; amount: number; bid: string | null; reason: string }) {
+  const id = 'EX-CNF-' + o.id;
+  if (S.exById.has(id)) return;
+  addEx(S, { id, kind: 'status_conflict', key: o.id, day: S.cur, amount: o.amount, tid: o.tid, ch: o.ch, bid: o.bid, reason: o.reason });
+  S.notes.push({ day: S.cur, by: 'system', ex: id, text: o.reason });
+}
+
+/** A repeat delivery is ignored, but one that carries a different amount is not really a repeat. */
+function checkRepeat(S: State, re: RawEvent) {
+  const first = S.rawByKey.get(re.key);
+  if (!first) return;
+  try {
+    const a = normalize(first), b = normalize(re);
+    if (a.type === 'payment' && b.type === 'payment' && a.amount !== b.amount) {
+      conflict(S, { id: re.id, tid: b.tid, ch: re.ch, amount: b.amount, bid: S.txns.get(b.tid)?.borrowerId ?? null, reason: 'A repeat delivery of ' + b.tid + ' carried a different amount (' + fmtRs(b.amount) + ', first received as ' + fmtRs(a.amount) + ').' });
+    }
+  } catch { /* A malformed repeat has nothing to compare. */ }
+}
+
 function onRaw(S: State, re: RawEvent) {
   S.rawById.set(re.id, re);
-  if (S.seenRaw.has(re.key)) { S.ignored.push(re); return; }
+  if (S.seenRaw.has(re.key)) { S.ignored.push(re); checkRepeat(S, re); return; }
   S.seenRaw.add(re.key);
+  S.rawByKey.set(re.key, re);
   S.accepted++;
   let c;
   try { c = normalize(re); } catch (err) {
@@ -193,13 +240,44 @@ function newTxn(o: Pick<Txn, 'tid' | 'ch' | 'day' | 'min' | 'amount' | 'phone' |
   };
 }
 
+/** Transaction IDs are only unique per channel. A second channel using the same one gets a suffixed ID here. */
+function ownTid(S: State, tid: string, ch: PayCh): string {
+  const other = S.txns.get(tid);
+  // BK-… IDs belong to bank lines.
+  return /^BK-\d+$/.test(tid) || (other && other.ch !== ch) ? tid + '~' + ch : tid;
+}
+
 function onPayment(S: State, c: Extract<ReturnType<typeof normalize>, { type: 'payment' }>) {
-  // A pending transfer that later succeeds or fails is the same payment: the final status replaces it.
-  const prev = S.txns.get(c.tid);
-  if (prev && prev.state === 'pending' && c.status !== 'pending') S.txnList.splice(S.txnList.indexOf(prev), 1);
-  const t = newTxn({ tid: c.tid, ch: c.ch, day: c.day, min: c.min, amount: c.amount, phone: c.phone, name: c.name || null, ref: c.ref || '', status: c.status, failReason: c.failReason, rawId: c.rawId });
+  const tid = ownTid(S, c.tid, c.ch);
+  const prev = S.txns.get(tid);
+  if (prev) {
+    // A pending transfer that later succeeds or fails, or a failed one that later succeeds, is the same payment:
+    // the new status replaces it. Anything else would overwrite money already in the books.
+    const replaces = (prev.state === 'pending' && c.status !== 'pending') || (prev.state === 'failed' && c.status === 'success');
+    if (!replaces) {
+      conflict(S, { id: c.rawId, tid, ch: c.ch, amount: c.amount, bid: prev.borrowerId, reason: 'The channel reported ' + tid + ' as ' + c.status + ' after it was already recorded as ' + (prev.state ?? prev.status) + '. The earlier record stands.' });
+      return;
+    }
+    S.txnList.splice(S.txnList.indexOf(prev), 1);
+  }
+  const t = newTxn({ tid, ch: c.ch, day: c.day, min: c.min, amount: c.amount, phone: c.phone, name: c.name || null, ref: c.ref || '', status: c.status, failReason: c.failReason, rawId: c.rawId });
   S.txns.set(t.tid, t);
   S.txnList.push(t);
+  receive(S, t);
+  if (t.status === 'success') applyWaitingReversal(S, c.ch, c.tid);
+}
+
+/** A reversal that reached us before its payment is applied as soon as the payment arrives. */
+function applyWaitingReversal(S: State, ch: PayCh, tid: string) {
+  const waiting = S.pendingReversals.get(ch + ':' + tid);
+  if (!waiting) return;
+  S.pendingReversals.delete(ch + ':' + tid);
+  const ex = S.exById.get('EX-CNF-' + waiting.rawId);
+  if (ex && ex.status !== 'resolved') { ex.status = 'resolved'; ex.resolution = { action: 'auto', je: null, note: 'The payment arrived and the reversal was applied to it', by: 'system', day: S.cur }; }
+  onReversal(S, waiting.payload as Reversal);
+}
+
+function receive(S: State, t: Txn) {
   const id = identify(S, t);
   if ('rule' in id) { t.borrowerId = id.bid; t.rule = id.rule; t.conf = id.conf; t.autoRule = id.rule; t.autoBid = id.bid; }
   if (t.status === 'failed') { t.state = 'failed'; if (!t.borrowerId && 'conflict' in id) t.borrowerId = id.conflict.suggest; return; }
@@ -284,10 +362,23 @@ function addToBatch(S: State, t: Txn) {
   if (b.late) t.batchLate = true;
 }
 
-function onReversal(S: State, c: Extract<ReturnType<typeof normalize>, { type: 'reversal' }>) {
-  const t = S.txns.get(c.tid);
-  if (!t || t.state === 'reversed' || t.state === 'failed' || t.state === 'pending' || t.state === 'refunded') {
-    S.notes.push({ day: S.cur, by: 'system', text: 'Reversal for ' + c.tid + ' logged; ' + (t?.state === 'refunded' ? 'the payment was already refunded, check with the channel' : 'nothing to reverse') });
+type Reversal = Extract<ReturnType<typeof normalize>, { type: 'reversal' }>;
+
+function onReversal(S: State, c: Reversal) {
+  // A channel can only reverse its own payment.
+  const own = (x: Txn | undefined) => (x && x.ch === c.ch ? x : undefined);
+  const t = own(S.txns.get(c.tid)) ?? own(S.txns.get(c.tid + '~' + c.ch));
+  if (!t || t.state === 'pending') {
+    S.pendingReversals.set(c.ch + ':' + c.tid, { rawId: c.rawId, payload: c });
+    conflict(S, { id: c.rawId, tid: c.tid, ch: c.ch, amount: t?.amount ?? 0, bid: t?.borrowerId ?? null, reason: CH[c.ch].name + ' reversed ' + c.tid + ' before the payment arrived. It will be applied when the payment does.' });
+    return;
+  }
+  if (t.state === 'refunded') {
+    conflict(S, { id: c.rawId, tid: t.tid, ch: c.ch, amount: t.amount, bid: t.borrowerId, reason: CH[c.ch].name + ' reversed ' + t.tid + ' after it had already been refunded. The money may have gone out twice: check with the channel.' });
+    return;
+  }
+  if (t.state === 'reversed' || t.state === 'failed') {
+    S.notes.push({ day: S.cur, by: 'system', text: 'Reversal for ' + c.tid + ' logged; nothing to reverse' });
     return;
   }
   const origs = t.entries.map(id => S.ledger.entries.find(e => e.id === id)).filter((e): e is Entry => !!e && !e.reversedBy);
@@ -315,10 +406,79 @@ function onReversal(S: State, c: Extract<ReturnType<typeof normalize>, { type: '
     if (old && old.status !== 'resolved') { old.status = 'resolved'; old.resolution = { action: 'auto', je: null, note: 'Channel reversed the payment', by: 'system', day: S.cur }; }
   }
   // A refund not paid out yet is no longer owed: the channel took the money back itself.
-  const pay = S.exById.get('EX-PAY-' + t.tid);
-  if (pay && pay.status !== 'resolved') { pay.status = 'resolved'; pay.resolution = { action: 'auto', je: null, note: 'Channel reversed the payment, so there is nothing to refund', by: 'system', day: S.cur }; }
+  for (const pay of S.exceptions) {
+    if (pay.kind === 'refund_payable' && pay.tid === t.tid && pay.status !== 'resolved') { pay.status = 'resolved'; pay.resolution = { action: 'auto', je: null, note: 'Channel reversed the payment, so there is nothing to refund', by: 'system', day: S.cur }; }
+  }
   const ex = addEx(S, { id: 'EX-REV-' + t.tid, kind: 'reversal', key: t.tid, tid: t.tid, day: S.cur, amount: t.amount, bid: t.borrowerId, reason: c.reason, nos, ch: t.ch });
   t.exId = ex.id;
+  if (t.borrowerId) {
+    reinstateRebates(S, t, c.rawId);
+    coverShortfall(S, t, t.borrowerId, c.rawId);
+  }
+}
+
+/**
+ * An interest saving was given for paying early. If the money that bought it is taken back, the same share of the
+ * saving goes back onto the last installment still owing.
+ */
+function reinstateRebates(S: State, t: Txn, rawId: string) {
+  const loan = S.loanByBid.get(t.borrowerId!);
+  if (!loan) return;
+  for (const ev of S.servicing) {
+    if (ev.bid !== t.borrowerId || !ev.rebate || !ev.amount) continue;
+    const share = ev.funding.filter(f => f.tid === t.tid).reduce((s, f) => s + f.amt, 0);
+    const back = Math.min(ev.rebate, Math.round((ev.rebate * share) / ev.amount));
+    const last = openRows(S.insts.filter(i => i.bid === ev.bid)).pop();
+    if (!back || !last) continue;
+    last.interest += back;
+    last.amount += back;
+    last.waived = Math.max(0, last.waived - back);
+    last.fullDay = null;
+    loan.total += back;
+    S.ledger.post({ day: S.cur, reason: 'INTEREST_REINSTATED', params: { bid: ev.bid, amount: back, tid: t.tid, ch: t.ch }, lines: [{ acct: '1200', sub: ev.bid, dr: back }, { acct: '4000', cr: back }], src: [loan.id, t.tid, rawId], actor: 'system: channel feed' });
+  }
+}
+
+/**
+ * A reversed payment's extra may already have been used as credit. Credit can never go below zero, so the use is
+ * undone: first a refund of credit not yet paid out, then installments that credit had paid, newest first. If the
+ * money has already left the bank, it is added back to what the borrower owes.
+ */
+function coverShortfall(S: State, t: Txn, bid: string, rawId: string) {
+  let short = S.ledger.balance('2000', bid);
+  if (short <= 0) return;
+  const src = [t.tid, rawId];
+  const waiting = S.exceptions.filter(e => e.kind === 'refund_payable' && e.bid === bid && e.from === 'credit' && e.status !== 'resolved').reverse();
+  for (const pay of waiting) {
+    if (short <= 0) break;
+    const e = S.ledger.post({ day: S.cur, reason: 'CREDIT_REFUND_CANCELLED', params: { bid, amount: pay.amount, tid: t.tid }, lines: [{ acct: '2200', sub: bid, dr: pay.amount }, { acct: '2000', sub: bid, cr: pay.amount }], src: [...src, pay.id], actor: 'system: channel feed' });
+    pay.status = 'resolved';
+    pay.resolution = { action: 'auto', je: e.id, note: 'The payment behind this credit was reversed', by: 'system', day: S.cur };
+    short -= pay.amount;
+  }
+  if (short <= 0) return;
+  const used = S.insts.filter(i => i.bid === bid).flatMap(i => i.parts.filter(p => p.tid === null).map(p => ({ i, p }))).sort((a, b) => b.p.day - a.p.day || b.i.due - a.i.due);
+  let undone = 0;
+  const nos: number[] = [];
+  for (const { i, p } of used) {
+    if (undone === short) break;
+    const take = Math.min(p.amt, short - undone);
+    p.amt -= take;
+    i.paid -= take;
+    undone += take;
+    if (!p.amt) i.parts.splice(i.parts.indexOf(p), 1);
+    if (i.paid < i.amount) i.fullDay = null;
+    nos.push(i.no);
+  }
+  if (undone) {
+    S.ledger.post({ day: S.cur, reason: 'CREDIT_UNAPPLIED', params: { bid, amount: undone, tid: t.tid, ch: t.ch, nos: nos.reverse() }, lines: [{ acct: '1200', sub: bid, dr: undone }, { acct: '2000', sub: bid, cr: undone }], src, actor: 'system: channel feed' });
+    short -= undone;
+  }
+  const loan = S.loanByBid.get(bid);
+  if (short <= 0 || !loan) return;
+  const row = addRow(S, loan, 'recovery', { due: S.cur + 7, from: S.cur, principal: short });
+  loan.total += short;
+  S.ledger.post({ day: S.cur, reason: 'CREDIT_SHORTFALL_DUE', params: { bid, amount: short, tid: t.tid, ch: t.ch, payDay: row.due }, lines: [{ acct: '1200', sub: bid, dr: short }, { acct: '2000', sub: bid, cr: short }], src: [...src, row.id], actor: 'system: channel feed' });
 }
 
 export const bankKey = (bl: BankLine) => bl.key ?? bl.id;
@@ -404,13 +564,43 @@ function recoverClaim(S: State, claim: Exception, amount: number, debit: AcctCod
 }
 /** A refund, or money owed back to a channel, waiting to be paid out of the bank. */
 function openPayable(S: State, o: { key: string; tid?: string; batch?: string; bid: string | null; amount: number; ch: Ch; from: string; day: number }) {
-  const id = 'EX-PAY-' + o.key;
-  if (S.exById.has(id)) return;
+  // A refund cancelled and decided again gets its own item.
+  let id = 'EX-PAY-' + o.key;
+  for (let k = 2; S.exById.has(id); k++) {
+    if (S.exById.get(id)!.status !== 'resolved') return;
+    id = 'EX-PAY-' + o.key + '-' + k;
+  }
   addEx(S, { id, kind: 'refund_payable', key: o.key, day: o.day, amount: o.amount, bid: o.bid, ch: o.ch, from: o.from, ...(o.tid ? { tid: o.tid } : {}), ...(o.batch ? { batch: o.batch } : {}) });
+}
+
+/** Withdraw a refund that hasn't been paid out. The money goes back to where it was before the decision. */
+function cancelRefund(S: State, ex: Exception, day: number, by: string, reason?: string) {
+  const original = ex.from && ex.from !== 'credit' ? S.exById.get(ex.from) : undefined;
+  const t = ex.tid ? S.txns.get(ex.tid) : undefined;
+  if (ex.from === 'credit') {
+    const e = S.ledger.post({ day, reason: 'CREDIT_REFUND_CANCELLED', params: clean({ bid: ex.bid, amount: ex.amount, note: reason }), lines: [{ acct: '2200', sub: ex.bid, dr: ex.amount }, { acct: '2000', sub: ex.bid, cr: ex.amount }], src: [ex.id], actor: by });
+    resolveEx(S, ex, 'cancel', e.id, 'Refund cancelled; the money is back in the borrower’s credit', by, day, reason);
+    return;
+  }
+  if (!original || (t ? t.state !== 'refund_due' : original.kind !== 'settlement_over')) return;
+  const e = S.ledger.post({
+    day, reason: 'REFUND_CANCELLED', params: clean({ tid: t?.tid, batch: ex.batch, ch: ex.ch, amount: ex.amount, bid: ex.bid ?? null, payDay: t?.day, note: reason }),
+    lines: [{ acct: '2200', sub: ex.bid ?? null, dr: ex.amount }, { acct: '2100', cr: ex.amount }], src: [t?.tid ?? ex.batch!, ex.id], actor: by,
+  });
+  resolveEx(S, ex, 'cancel', e.id, 'Refund cancelled; the money is back in suspense for review', by, day, reason);
+  // The money is unexplained again, so it needs a review item again.
+  let id = original.id + '-R';
+  for (let k = 2; S.exById.has(id); k++) id = original.id + '-R' + k;
+  const { resolution: _r, claim: _c, status: _s, ...rest } = original;
+  void _r; void _c; void _s;
+  addEx(S, { ...rest, id, day });
+  if (t) { t.state = 'held'; t.exId = id; t.entries.push(e.id); }
+  else { const b = S.batches.get(ex.batch!); if (b) b.exId = id; }
 }
 
 /* ---------------- Ops decisions and borrower reports ---------------- */
 function applyAction(S: State, a: Action) {
+  if (a.type === 'service') { serviceLoan(S, a); return; }
   const TODAY = a.at ?? S.today;
   const OPS_BY = a.by || OPS;
   const reason = typeof a.note === 'string' && a.note.trim() ? a.note.trim().slice(0, 200) : undefined;
@@ -418,7 +608,9 @@ function applyAction(S: State, a: Action) {
   if (a.type === 'report') { addReport(S, a, TODAY); return; }
   const ex = S.exById.get(a.exId);
   if (!ex || ex.status === 'resolved') return;
-  if (a.type === 'apply') {
+  if (a.type === 'cancel_refund') {
+    if (ex.kind === 'refund_payable') cancelRefund(S, ex, TODAY, OPS_BY, reason);
+  } else if (a.type === 'apply') {
     const t = ex.tid ? S.txns.get(ex.tid) : undefined;
     if (!t || t.state !== 'held' || !S.bById.has(a.bid)) return;
     t.borrowerId = a.bid; t.rule = 'Ops review'; t.conf = 1;
@@ -478,7 +670,7 @@ function applyAction(S: State, a: Action) {
     const e = S.ledger.post({
       day: TODAY, reason: 'REFUND_PAID',
       params: clean({ tid: t?.tid, ch: ex.ch, amount: ex.amount, bid: ex.bid ?? null, payDay: t?.day, batch: b?.id, batchDay: b?.day, payRef: ref, note: reason }),
-      lines: [{ acct: '2200', sub: ex.bid ?? null, dr: ex.amount }, { acct: '1000', cr: ex.amount }], src: [t?.tid ?? b?.id ?? ex.key, ex.id], actor: OPS_BY,
+      lines: [{ acct: '2200', sub: ex.bid ?? null, dr: ex.amount }, { acct: '1000', cr: ex.amount }], src: [t?.tid ?? b?.id, ex.id].filter((x): x is string => !!x), actor: OPS_BY,
     });
     if (t) { t.entries.push(e.id); t.state = 'refunded'; }
     resolveEx(S, ex, 'paid', e.id, 'Paid out' + (ref ? ', reference ' + ref : ''), OPS_BY, TODAY, reason);
@@ -495,9 +687,14 @@ function resolveEx(S: State, ex: Exception, action: string, je: string | null, n
   }
 }
 function addReport(S: State, a: Extract<Action, { type: 'report' }>, TODAY: number) {
-  const id = 'EX-RPT-' + String(a.n).padStart(3, '0');
-  if (S.exById.has(id)) return;
   const tid = String(a.tid || '').trim().toUpperCase();
+  // Two reports filed at the same moment can carry the same number. Only a true repeat is dropped.
+  let id = 'EX-RPT-' + String(a.n).padStart(3, '0');
+  for (let n = a.n + 1; S.exById.has(id); n++) {
+    const prior = S.exById.get(id)!;
+    if (prior.bid === a.bid && prior.reportedTid === tid && prior.amount === a.amount) return;
+    id = 'EX-RPT-' + String(n).padStart(3, '0');
+  }
   const ex: Exception = { id, kind: 'borrower_report', key: id, day: TODAY, bid: a.bid, amount: a.amount, ch: a.ch, payDay: a.day, reportedTid: tid, tid: null, status: 'open' };
   const t = S.txns.get(tid);
   if (!t) ex.finding = 'not_found';

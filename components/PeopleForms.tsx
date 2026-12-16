@@ -1,6 +1,6 @@
 'use client';
 import { useActionState, useState, type ReactNode } from 'react';
-import { addBorrower, addStaffMember, issueLoan, resetPin, type FormState } from '@/app/console/people-actions';
+import { addBorrower, addStaffMember, changeMyPassword, issueLoan, resetPin, type FormState } from '@/app/console/people-actions';
 import { dayFromIso, fmtDate, fmtRs, iso } from '@/lib/engine/util';
 
 function Result({ state, pending }: { state: FormState; pending: boolean }) {
@@ -98,8 +98,20 @@ export function AddStaffForm() {
     <form action={action} className="form grid3" key={state.ok ?? 'f'}>
       <F id="ns-u" label="Username"><input id="ns-u" name="username" autoCapitalize="none" spellCheck={false} autoComplete="off" required /></F>
       <F id="ns-n" label="Name"><input id="ns-n" name="name" autoComplete="off" required /></F>
-      <F id="ns-p" label="Password" hint="At least 8 characters."><input id="ns-p" name="password" type="password" autoComplete="new-password" required /></F>
+      <F id="ns-p" label="Password" hint="At least 10 characters."><input id="ns-p" name="password" type="password" autoComplete="new-password" required /></F>
       <div className="span3"><Result state={state} pending={pending} /><button type="submit" className="btn ghost" disabled={pending}>{pending ? 'Adding…' : 'Add staff member'}</button></div>
+    </form>
+  );
+}
+
+export function ChangePasswordForm() {
+  const [state, action, pending] = useActionState<FormState, FormData>(changeMyPassword, {});
+  return (
+    <form action={action} className="form grid3" key={state.ok ?? 'f'}>
+      <F id="cp-c" label="Current password"><input id="cp-c" name="current" type="password" autoComplete="current-password" required /></F>
+      <F id="cp-n" label="New password" hint="At least 10 characters."><input id="cp-n" name="password" type="password" autoComplete="new-password" required /></F>
+      <F id="cp-a" label="New password again"><input id="cp-a" name="again" type="password" autoComplete="new-password" required /></F>
+      <div className="span3"><Result state={state} pending={pending} /><button type="submit" className="btn" disabled={pending}>{pending ? 'Saving…' : 'Change password'}</button></div>
     </form>
   );
 }

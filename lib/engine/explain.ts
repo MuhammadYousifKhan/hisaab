@@ -5,8 +5,10 @@ import type { Ch, Entry, Lang } from './types';
 import { LTR, fmtDate, fmtRs, maskPhone } from './util';
 
 function nos(list: number[] | undefined, lang: Lang): string {
-  const xs = Array.from(new Set(list || []));
-  if (!xs.length) return '';
+  // Rows numbered above 1000 are not scheduled installments (an early repayment that was later reversed).
+  const all = Array.from(new Set(list || []));
+  const xs = all.filter(n => n <= 1000);
+  if (!xs.length) return all.length ? (lang === 'ur' ? 'اضافی رقم' : 'for an extra amount') : '';
   if (lang === 'ur') return xs.join(' اور ');
   if (xs.length === 1) return '#' + xs[0];
   return xs.slice(0, -1).map(n => '#' + n).join(', ') + ' and #' + xs[xs.length - 1];
@@ -22,7 +24,49 @@ export function explain(e: Entry, lang: Lang = 'en'): string {
   const appliedNos = applied.map(a => a.no);
   const appliedSum = applied.reduce((s, a) => s + a.amt, 0);
   switch (e.reason) {
+    // Staff notes are shown beside these entries, never built into the sentence.
+    case 'EARLY_REPAYMENT':
+      return ur ? 'آپ کے کریڈٹ میں سے ' + R(p.amount) + ' قرض کی پیشگی ادائیگی میں لگائے گئے۔' : R(p.amount) + ' of received credit applied as an early repayment.';
+    case 'LATE_FEE':
+      return ur
+        ? (p.no ? 'قسط نمبر ' + p.no + ' پر ' : '') + R(p.amount) + ' تاخیر کی فیس شامل کی گئی۔'
+        : R(p.amount) + ' late fee added' + (p.no ? ' to installment #' + p.no : '') + '.';
+    case 'CHARGE_WAIVED':
+      return ur
+        ? R(p.amount) + (p.target === 'late_fee' ? ' تاخیر کی فیس معاف کی گئی۔' : ' کے چارجز معاف کیے گئے۔')
+        : R(p.amount) + (p.target === 'late_fee' ? ' of late fees waived.' : ' of charges waived.');
+    case 'INTEREST_REBATE':
+      return ur ? 'وقت سے پہلے ادائیگی پر ' + R(p.amount) + ' سود کم کر دیا گیا۔' : R(p.amount) + ' of interest not yet earned was taken off because of the early repayment.';
+    case 'INTEREST_REINSTATED':
+      return ur
+        ? C(p.ch) + ' کی ادائیگی واپس ہونے سے ' + R(p.amount) + ' سود دوبارہ شامل کیا گیا۔'
+        : 'The ' + C(p.ch) + ' payment behind an early repayment was reversed, so ' + R(p.amount) + ' of the interest saved was added back.';
+    case 'RESTRUCTURE_INTEREST': {
+      const more = (p.diff ?? 0) > 0;
+      return ur
+        ? 'آپ کی ادائیگی کا منصوبہ بدلا گیا۔ نئے منصوبے پر سود ' + R(p.amount) + (more ? ' زیادہ ہے۔' : ' کم ہے۔')
+        : 'The repayment plan was changed. Interest on the new plan is ' + R(p.amount) + (more ? ' more' : ' less') + ' than the interest it replaces.';
+    }
+    case 'CREDIT_REFUND_DUE':
+      return ur ? 'آپ کے کریڈٹ میں سے ' + R(p.amount) + ' آپ کو واپس کرنے کے لیے الگ کیے گئے۔' : R(p.amount) + ' of credit was set aside to be refunded.';
+    case 'CREDIT_REFUND_CANCELLED':
+      return ur ? R(p.amount) + ' کی واپسی منسوخ ہوئی۔ یہ رقم دوبارہ آپ کے کریڈٹ میں ہے۔' : 'A planned refund of ' + R(p.amount) + ' was cancelled; the money is back in credit.';
+    case 'CREDIT_UNAPPLIED':
+      return ur
+        ? C(p.ch) + ' کی ادائیگی واپس ہونے سے قسط نمبر ' + nos(p.nos, 'ur') + ' میں استعمال ہوئے ' + R(p.amount) + ' واپس لے لیے گئے۔ یہ رقم دوبارہ واجب ہے۔'
+        : 'Because the ' + C(p.ch) + ' payment was reversed, ' + R(p.amount) + ' of its credit was taken back from installment ' + nos(p.nos, 'en') + '. That amount is due again.';
+    case 'CREDIT_SHORTFALL_DUE':
+      return ur
+        ? 'ایک ادائیگی کی رقم واپس کی جا چکی تھی جب وہ ادائیگی منسوخ ہوئی، اس لیے ' + R(p.amount) + ' ' + D(p.payDay) + ' تک واجب ہیں۔'
+        : 'A payment was reversed after its money had already been paid back out, so ' + R(p.amount) + ' is due by ' + D(p.payDay) + '.';
+    case 'REFUND_CANCELLED':
+      return ur
+        ? R(p.amount) + ' کی واپسی منسوخ ہوئی۔ اس رقم کی دوبارہ جانچ ہو رہی ہے۔'
+        : 'A planned refund of ' + R(p.amount) + ' was cancelled; the money is back in suspense for review.';
     case 'LOAN_DISBURSED':
+      if (p.frequency) return ur
+        ? R(p.principal) + ' کا قرض جاری ہوا۔ کل واپسی ' + R(p.total) + '، سود ' + R(p.interest) + '، سروس چارج ' + R((p.fee ?? 0) - (p.interest ?? 0)) + '۔ اقساط: ' + p.n + (p.frequency === 'monthly' ? ' ماہانہ۔' : ' ہفتہ وار۔')
+        : 'Loan of ' + R(p.principal) + ': ' + R(p.total) + ' in ' + p.n + ' ' + p.frequency + ' installments, including ' + R(p.interest) + ' interest and ' + R((p.fee ?? 0) - (p.interest ?? 0)) + ' service charge.';
       return ur
         ? R(p.principal) + ' کا قرض شروع ہوا۔ کل ' + R(p.total) + ' واپس کرنے ہیں، ' + p.n + ' ہفتہ وار اقساط میں، جس میں ' + R(p.fee) + ' سروس چارج شامل ہے۔'
         : 'Loan of ' + R(p.principal) + ' started: ' + R(p.total) + ' to repay in ' + p.n + ' weekly installments, including a ' + R(p.fee) + ' service charge.';
@@ -50,9 +94,10 @@ export function explain(e: Entry, lang: Lang = 'en'): string {
     case 'CHANNEL_REVERSAL': {
       const why = ur ? REASON_UR[p.reason ?? ''] || p.reason : p.reason;
       if (!p.nos || !p.nos.length) {
+        const held = e.lines.some(l => l.acct === '2100');
         return ur
           ? C(p.ch) + ' نے ' + D(p.payDay) + ' والی ' + R(p.amount) + ' کی ادائیگی واپس کر دی (' + why + ')۔'
-          : C(p.ch) + ' reversed the ' + R(p.amount) + ' payment from ' + D(p.payDay) + ' (' + why + '). The amount held in suspense was released.';
+          : C(p.ch) + ' reversed the ' + R(p.amount) + ' payment from ' + D(p.payDay) + ' (' + why + ').' + (held ? ' The amount held in suspense was released.' : '');
       }
       return ur
         ? C(p.ch) + ' نے ' + D(p.payDay) + ' والی ' + R(p.amount) + ' کی ادائیگی واپس کر دی (' + why + ')۔ قسط نمبر ' + nos(p.nos, 'ur') + ' دوبارہ واجب ہے۔'
@@ -116,6 +161,9 @@ export function explain(e: Entry, lang: Lang = 'en'): string {
       return 'The extra ' + R(p.amount) + ' in the ' + C(p.ch) + ' settlement of ' + D(p.batchDay) + ' is owed back to ' + C(p.ch) + ', so it moved from suspense to amounts to pay out.';
     case 'REFUND_PAID': {
       const ref = p.payRef ? (ur ? ' (حوالہ ' + LTR(p.payRef) + ')' : ' (reference ' + p.payRef + ')') : '';
+      if (p.bid && !p.tid) {
+        return ur ? 'آپ کے کریڈٹ میں سے ' + R(p.amount) + ' آپ کو واپس کر دیے گئے' + ref + '۔' : R(p.amount) + ' of your credit was refunded to you' + ref + '.';
+      }
       if (p.bid) {
         return ur
           ? D(p.payDay) + ' والی ' + R(p.amount) + ' کی اضافی ادائیگی آپ کو واپس کر دی گئی' + ref + '۔'

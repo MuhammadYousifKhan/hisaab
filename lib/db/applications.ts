@@ -1,7 +1,7 @@
 // Loan applications from the public form. An application is only a request: no borrower, loan or money exists
 // until staff approve it, and approval goes through the same append-only path as a borrower added by staff.
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { verifySecret } from '@/lib/auth/password';
+import { spendTime, verifySecret } from '@/lib/auth/password';
 import type { PayCh } from '@/lib/engine';
 import type { Conn } from './client';
 import { applications, borrowers } from './schema';
@@ -56,19 +56,24 @@ export async function pendingCount(conn: Conn, bookId: number): Promise<number> 
 /** For sign-in: the newest application from this phone whose PIN matches, if no borrower exists yet. */
 export async function applicationFor(conn: Conn, bookId: number, phone: string, pin: string): Promise<AppRow | null> {
   const [row] = await conn.db.select().from(applications).where(and(eq(applications.bookId, bookId), eq(applications.phone, phone))).orderBy(desc(applications.id)).limit(1);
-  return row && (await verifySecret(pin, row.pinHash)) ? row : null;
+  // Spend the same time whether or not this number has ever applied.
+  if (!row) { await spendTime(pin); return null; }
+  return (await verifySecret(pin, row.pinHash)) ? row : null;
 }
 
 /** Approve: open the borrower's account with the PIN they chose, issue the loan, and mark the application approved. */
 export async function approveApplication(conn: Conn, bookId: number, id: number, loan: Omit<NewLoan, 'bid'>, by: string): Promise<{ bid: string; loanId: string } | { error: string }> {
-  const [a] = await conn.db.select().from(applications).where(and(eq(applications.bookId, bookId), eq(applications.id, id))).limit(1);
+  return conn.db.transaction(async tx => {
+  const scoped = { ...conn, db: tx as unknown as Conn['db'] };
+  const [a] = await tx.select().from(applications).where(and(eq(applications.bookId, bookId), eq(applications.id, id))).limit(1).for('update');
   if (!a || a.status !== 'pending') return { error: 'That application was already decided.' };
-  const b = await appendBorrower(conn, bookId, { name: a.name, nameUr: '', phone: a.phone, work: a.work, workUr: '', city: a.city, ch: a.channel as PayCh }, a.pinHash, by);
+  const b = await appendBorrower(scoped, bookId, { name: a.name, nameUr: '', phone: a.phone, work: a.work, workUr: '', city: a.city, ch: a.channel as PayCh }, a.pinHash, by);
   if ('error' in b) return { error: 'A borrower with this phone number already exists.' };
-  const l = await appendLoan(conn, bookId, { ...loan, bid: b.id }, by);
-  await conn.db.update(applications).set({ status: 'approved', borrowerId: b.id, decidedBy: by, decidedAt: new Date() }).where(eq(applications.id, id));
-  if ('error' in l) return { error: 'Account ' + b.id + ' opened, but the loan was not issued (' + l.error + '). Issue it from the loan form.' };
+  const l = await appendLoan(scoped, bookId, { ...loan, bid: b.id }, by);
+  if ('error' in l) throw new Error('Approval rolled back: ' + l.error);
+  await tx.update(applications).set({ status: 'approved', borrowerId: b.id, decidedBy: by, decidedAt: new Date() }).where(eq(applications.id, id));
   return { bid: b.id, loanId: l.id };
+  });
 }
 
 export async function declineApplication(conn: Conn, bookId: number, id: number, by: string): Promise<boolean> {

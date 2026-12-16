@@ -4,7 +4,7 @@ import { reportPayment, type ReportState } from '@/app/actions';
 
 export interface ReportStrings {
   fCh: string; fAmt: string; fDate: string; fTid: string; fTidHint: string; fSend: string;
-  eTid: string; eAmt: string; eOther: string; sent: string; sending: string;
+  eTid: string; eAmt: string; eOther: string; eMany: string; eDup: string; sent: string; sending: string;
 }
 interface Props {
   bid: string; bookId: number; strings: ReportStrings;

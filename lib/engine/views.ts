@@ -13,6 +13,8 @@ export function instStatus(i: Installment, today: number): InstStatus {
 }
 
 const APPLY = new Set(['PAYMENT_APPLIED', 'PARTIAL_PAYMENT', 'OVERPAYMENT_CREDIT', 'SUSPENSE_APPLIED']);
+/** Only real scheduled installments say anything about how someone repays. */
+export const countsInRecord = (i: Installment) => !i.kind && !i.closed && i.amount > 0;
 export function entryById(S: State, id: string): Entry | undefined {
   return S.ledger.entries.find(e => e.id === id);
 }
@@ -29,7 +31,7 @@ export interface BorrowerSummary {
   b: State['borrowers'][number]; loan: Loan | null; insts: InstView[];
   owed: number; credit: number; paid: number; pays: Txn[]; onWay: number;
   overdue: InstView[]; next: InstView | null; changes: Entry[];
-  record: { due: number; paid: number; onTime: number; late: number; streak: number; months: number; repaid: number };
+  record: { due: number; paid: number; onTime: number; late: number; streak: number; months: number; repaid: number; restructures: number; rescheduledPastDue: number };
   est: { a: number; b: number; rate: number } | null; reports: Exception[];
 }
 
@@ -40,15 +42,16 @@ export function borrowerSummary(S: State, bid: string): BorrowerSummary {
   const owed = S.ledger.balance('1200', bid);
   const credit = -S.ledger.balance('2000', bid);
   const paid = loan ? loan.total - owed : 0;
-  const linked = new Set(S.reports.filter(r => r.bid === bid && r.tid).map(r => r.tid as string));
-  const pays = S.txnList.filter(t => t.borrowerId === bid || linked.has(t.tid)).slice().sort((x, y) => y.day - x.day || y.min - x.min);
+  // A self-reported reference does not grant access to another person's payment.
+  const pays = S.txnList.filter(t => t.borrowerId === bid).slice().sort((x, y) => y.day - x.day || y.min - x.min);
   const onWay = pays.filter(t => t.state === 'applied' && !t.settled && t.borrowerId === bid).reduce((s, t) => s + t.amount, 0);
   const open = insts.filter(i => i.paid < i.amount);
   const overdue = open.filter(i => i.due < TODAY);
   const next = open.find(i => i.due >= TODAY) || null;
   const changes = S.ledger.entries.filter(e => e.lines.some(l => l.sub === bid)).slice().reverse();
-  const dueSoFar = insts.filter(i => i.due <= TODAY);
-  const full = insts.filter(i => i.paid >= i.amount);
+  const rated = insts.filter(countsInRecord);
+  const dueSoFar = rated.filter(i => i.due <= TODAY);
+  const full = rated.filter(i => i.paid >= i.amount);
   const onTime = full.filter(i => (i.fullDay ?? Infinity) <= i.due).length;
   let streak = 0;
   for (const i of dueSoFar.slice().reverse()) {
@@ -59,20 +62,22 @@ export function borrowerSummary(S: State, bid: string): BorrowerSummary {
   const record = {
     due: dueSoFar.length, paid: full.length, onTime, late: full.length - onTime, streak,
     months: loan ? Math.max(1, Math.round((TODAY - loan.start) / 30.4)) : 0, repaid: insts.reduce((s, i) => s + i.paid, 0),
+    restructures: loan?.restructures ?? 0, rescheduledPastDue: loan?.rescheduledPastDue ?? 0,
   };
   let est: BorrowerSummary['est'] = null;
   if (open.length) {
-    const lastDue = insts[insts.length - 1].due;
+    const lastDue = Math.max(...open.map(i => i.due));
     const rate = dueSoFar.length ? onTime / dueSoFar.length : 1;
-    const a = lastDue + overdue.length * 7;
-    est = { a, b: a + (rate >= 0.85 ? 7 : 21), rate };
+    const period = loan?.terms?.frequency === 'monthly' ? 30 : 7;
+    const a = lastDue + overdue.length * period;
+    est = { a, b: a + (rate >= 0.85 ? period : period * 3), rate };
   }
   const reports = S.reports.filter(r => r.bid === bid).slice().reverse();
   return { b, loan, insts, owed, credit, paid, pays, onWay, overdue, next, changes, record, est, reports };
 }
 
 function onTimeRate(S: State, bid: string): number {
-  const due = S.insts.filter(i => i.bid === bid && i.due < S.today);
+  const due = S.insts.filter(i => i.bid === bid && i.due < S.today && countsInRecord(i));
   const ok = due.filter(i => i.paid >= i.amount && (i.fullDay ?? Infinity) <= i.due).length;
   return (ok + 1) / (due.length + 2);
 }

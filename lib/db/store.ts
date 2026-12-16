@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { ACCTS, OPS, buildLive, explain, pktNow, replayFiles } from '@/lib/engine';
 import type { Action, AcctCode, BankLine, BorrowerIn, Entry, LoanIn, PayCh, RawEvent, State } from '@/lib/engine';
-import { rawEventFor } from '@/lib/ingest/payloads';
+import { isValidPayload, rawEventFor } from '@/lib/ingest/payloads';
 import { getConn, type Conn } from './client';
 import { APPEND_ONLY, actions, bankLines, books, borrowerLogins, borrowers, journalEntries, journalLines, loans, rawEvents } from './schema';
 
@@ -84,6 +84,7 @@ export async function appendAction(conn: Conn, bookId: number, action: Action): 
   });
 }
 
+const CORRECTED = ':corrected';
 export interface RawIn { ch: PayCh; payload: Record<string, unknown> }
 export interface RawOut { id: string; ord: number; key: string; tid: string; duplicate: boolean }
 
@@ -92,11 +93,19 @@ export async function appendRaw(conn: Conn, bookId: number, items: RawIn[]): Pro
   if (!items.length) return [];
   return withBook(conn, bookId, async ({ tx, recv, take }) => {
     const rows = items.map(it => rawEventFor(it.ch, it.payload, recv));
-    const keys = Array.from(new Set(rows.map(r => r.key)));
-    const seen = new Set<string>();
+    const keys = Array.from(new Set(rows.flatMap(r => [r.key, r.key + CORRECTED])));
+    const seen = new Set<string>(), good = new Set<string>(), bad = new Set<string>();
     for (const part of chunk(keys, 500)) {
-      const have = await tx.select({ k: rawEvents.idempotencyKey }).from(rawEvents).where(and(eq(rawEvents.bookId, bookId), inArray(rawEvents.idempotencyKey, part)));
-      for (const h of have) seen.add(h.k);
+      const have = await tx.select({ k: rawEvents.idempotencyKey, ch: rawEvents.channel, payload: rawEvents.payload }).from(rawEvents).where(and(eq(rawEvents.bookId, bookId), inArray(rawEvents.idempotencyKey, part)));
+      for (const h of have) {
+        seen.add(h.k);
+        (isValidPayload(h.ch as PayCh, h.payload as Record<string, unknown>) ? good : bad).add(h.k);
+      }
+    }
+    // Books written by earlier versions let a malformed payload take its transaction's key. A valid resend of one
+    // gets its own key, so it is posted instead of being ignored as a repeat.
+    for (const r of rows) {
+      if (!r.key.includes(':invalid:') && bad.has(r.key) && !good.has(r.key)) r.key += CORRECTED;
     }
     const first = take(rows.length);
     const out: RawOut[] = [];
@@ -151,7 +160,7 @@ export async function appendBorrower(conn: Conn, bookId: number, b: NewBorrower,
   });
 }
 
-export interface NewLoan { bid: string; principal: number; fee: number; n: number; firstDue: number }
+export interface NewLoan { bid: string; principal: number; fee: number; n: number; firstDue: number; terms?: import('@/lib/loans/calculate').Terms }
 
 /** Issue a loan. The disbursement entry is posted by the engine on the day it is issued. */
 export async function appendLoan(conn: Conn, bookId: number, l: NewLoan, by: string): Promise<{ id: string } | { error: 'borrower' | 'has_loan' | 'due' }> {
@@ -162,7 +171,7 @@ export async function appendLoan(conn: Conn, bookId: number, l: NewLoan, by: str
     const [has] = await tx.select({ id: loans.id }).from(loans).where(and(eq(loans.bookId, bookId), eq(loans.borrowerId, l.bid))).limit(1);
     if (has) return { error: 'has_loan' as const };
     const id = 'L' + l.bid.slice(1);
-    await tx.insert(loans).values({ bookId, id, ord: take(1), borrowerId: l.bid, principalPaisa: l.principal, feePaisa: l.fee, n: l.n, firstDue: l.firstDue, startDay: recv.day, createdBy: by });
+    await tx.insert(loans).values({ bookId, id, ord: take(1), borrowerId: l.bid, principalPaisa: l.principal, feePaisa: l.fee, n: l.n, firstDue: l.firstDue, startDay: recv.day, createdBy: by, terms: l.terms });
     return { id };
   });
 }
@@ -194,7 +203,7 @@ async function loadPeople(conn: Conn, bookId: number): Promise<{ borrowers: Borr
   const ls = await conn.db.select().from(loans).where(eq(loans.bookId, bookId)).orderBy(asc(loans.ord));
   return {
     borrowers: bs.map(b => ({ ord: Number(b.ord), recvDay: b.recvDay, id: b.id, name: b.name, ur: b.nameUr || b.name, work: b.work, workUr: b.workUr || b.work, city: b.city, phone: b.phone, ch: b.channel as PayCh })),
-    loans: ls.map(l => ({ ord: Number(l.ord), recvDay: l.startDay, id: l.id, bid: l.borrowerId, principal: Number(l.principalPaisa), fee: Number(l.feePaisa), n: l.n, firstDue: l.firstDue })),
+    loans: ls.map(l => ({ ord: Number(l.ord), recvDay: l.startDay, id: l.id, bid: l.borrowerId, principal: Number(l.principalPaisa), fee: Number(l.feePaisa), n: l.n, firstDue: l.firstDue, terms: l.terms ?? undefined })),
   };
 }
 
@@ -231,7 +240,8 @@ const isConn = (x: unknown): x is Conn => !!x && typeof x === 'object' && 'db' i
 export async function loadState(arg?: Conn | LoadOpts): Promise<Loaded> {
   const o: LoadOpts = isConn(arg) ? { conn: arg } : arg ?? {};
   const conn = o.conn ?? (await getConn());
-  const book = (o.bookId ? await getBook(conn, o.bookId) : null) ?? (await currentBook(conn));
+  const book = o.bookId ? await getBook(conn, o.bookId) : await currentBook(conn);
+  if (!book) throw new Error('Book not found');
   const today = clockFor(book).day;
   const key = conn.where + '|' + book.id + '|' + book.nextOrd + '|' + today;
   if (!g.__hisaabCache) g.__hisaabCache = new Map();
@@ -301,6 +311,9 @@ export async function dbChecks(L: Loaded): Promise<DbCheck[]> {
   return out;
 }
 
+/** Thrown to undo a proof trial that the database failed to stop. */
+class Unguarded extends Error {}
+
 export async function dbTryUnbalanced(conn: Conn, bookId: number, day: number): Promise<{ ok: boolean; msg: string }> {
   const id = 'JE-TEST-' + Date.now();
   try {
@@ -310,9 +323,13 @@ export async function dbTryUnbalanced(conn: Conn, bookId: number, day: number): 
         { bookId, entryId: id, lineNo: 1, account: '1000', debitPaisa: 1000000, creditPaisa: 0 },
         { bookId, entryId: id, lineNo: 2, account: '2100', debitPaisa: 0, creditPaisa: 990000 },
       ]);
+      // Run the commit-time check now, then roll back whatever it let through.
+      await tx.execute(sql`SET CONSTRAINTS ALL IMMEDIATE`);
+      throw new Unguarded();
     });
     return { ok: false, msg: 'The database accepted an unbalanced entry. This is a bug.' };
   } catch (err) {
+    if (err instanceof Unguarded) return { ok: false, msg: 'The database accepted an unbalanced entry. This is a bug. The trial was rolled back.' };
     const [left] = await rows(conn, sql`SELECT COUNT(*)::int AS n FROM journal_entries WHERE book_id = ${bookId} AND id = ${id}`);
     return { ok: Number(left.n) === 0, msg: errMsg(err) + (Number(left.n) === 0 ? ' Nothing was written.' : '') };
   }
@@ -322,17 +339,15 @@ export async function dbTryUnbalanced(conn: Conn, bookId: number, day: number): 
 export async function dbTryEdit(conn: Conn, bookId: number): Promise<{ ok: boolean; msg: string }> {
   const [first] = await conn.db.select({ id: journalEntries.id }).from(journalEntries).where(eq(journalEntries.bookId, bookId)).orderBy(asc(journalEntries.id)).limit(1);
   try {
-    if (first) {
-      await conn.db.update(journalEntries).set({ explanation: 'Quietly edited' }).where(and(eq(journalEntries.bookId, bookId), eq(journalEntries.id, first.id)));
-    } else {
-      const id = 'JE-TEST-' + Date.now();
-      await conn.db.transaction(async tx => {
-        await tx.insert(journalEntries).values({ bookId, id, day: 0, reason: 'TEST_EDIT', explanation: 'Throwaway entry', actor: 'proof: test', sourceIds: [], contentHash: 'test' });
-        await tx.update(journalEntries).set({ explanation: 'Quietly edited' }).where(and(eq(journalEntries.bookId, bookId), eq(journalEntries.id, id)));
-      });
-    }
+    await conn.db.transaction(async tx => {
+      const id = first?.id ?? 'JE-TEST-' + Date.now();
+      if (!first) await tx.insert(journalEntries).values({ bookId, id, day: 0, reason: 'TEST_EDIT', explanation: 'Throwaway entry', actor: 'proof: test', sourceIds: [], contentHash: 'test' });
+      await tx.update(journalEntries).set({ explanation: 'Quietly edited' }).where(and(eq(journalEntries.bookId, bookId), eq(journalEntries.id, id)));
+      throw new Unguarded();
+    });
     return { ok: false, msg: 'The database allowed a posted entry to be edited. This is a bug.' };
   } catch (err) {
+    if (err instanceof Unguarded) return { ok: false, msg: 'The database allowed a posted entry to be edited. This is a bug. The edit was rolled back.' };
     return { ok: true, msg: errMsg(err) + (first ? ' (tried ' + first.id + ')' : ' (this book has no entries yet, so a throwaway entry was used and rolled back)') };
   }
 }

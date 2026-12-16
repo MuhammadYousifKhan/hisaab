@@ -4,6 +4,7 @@
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
+import { allowAttempt } from '@/lib/auth/limit';
 import { actorName, getSession, loadView, requireOps } from '@/lib/auth/viewer';
 import { appendAction, dbReplay, dbTryEdit, dbTryUnbalanced, loadState } from '@/lib/db/store';
 import { claimLeft, tryUnbalanced } from '@/lib/engine';
@@ -12,7 +13,7 @@ import type { Action } from '@/lib/engine';
 const BookId = z.coerce.number().int().positive();
 const Bid = z.string().regex(/^B\d{2,4}$/);
 
-export type ReportState = { ok?: boolean; error?: 'eTid' | 'eAmt' | 'eOther'; n?: number };
+export type ReportState = { ok?: boolean; error?: 'eTid' | 'eAmt' | 'eOther' | 'eMany' | 'eDup'; n?: number };
 
 const Report = z.object({
   bid: Bid, ch: z.enum(['EP', 'JC', 'CA', 'RA', 'BR']), amt: z.string().max(20), day: z.coerce.number().int(), tid: z.string().max(40),
@@ -35,6 +36,9 @@ export async function reportPayment(_prev: ReportState, fd: FormData): Promise<R
   if (!Number.isFinite(v) || v <= 0 || v > 1_000_000) return { error: 'eAmt' };
   if (p.data.day < L.S.today - 30 || p.data.day > L.S.today) return { error: 'eOther' };
   if (!L.S.bById.has(bid)) return { error: 'eOther' };
+  if (L.S.reports.some(r => r.bid === bid && r.reportedTid === tid && r.status !== 'resolved')) return { error: 'eDup' };
+  // Each report is kept for good and lands in the staff queue, so one account can't send them without end.
+  if (session.role === 'borrower' && !(await allowAttempt(L.conn, 'report:' + bookId + ':' + bid, 8, 3600))) return { error: 'eMany' };
   const n = L.S.reports.length + 1;
   await appendAction(L.conn, L.book.id, { type: 'report', n, bid, ch: p.data.ch, amount: Math.round(v * 100), day: p.data.day, tid });
   revalidatePath('/', 'layout');
@@ -42,7 +46,7 @@ export async function reportPayment(_prev: ReportState, fd: FormData): Promise<R
 }
 
 const Ops = z.object({
-  type: z.enum(['apply', 'refund', 'accept_fee', 'claim', 'ack', 'return', 'recover', 'paid']),
+  type: z.enum(['apply', 'refund', 'accept_fee', 'claim', 'ack', 'return', 'recover', 'paid', 'cancel_refund']),
   exId: z.string().min(3).max(80),
   bid: Bid.optional().or(z.literal('')),
   claim: z.string().max(80).optional().or(z.literal('')),
@@ -66,7 +70,10 @@ export async function opsDecision(fd: FormData): Promise<void> {
     if (!c || c.kind !== 'settlement_short' || c.status === 'resolved') redirect('/console?tab=queue&err=claim');
     if (ex.amount > claimLeft(c)) redirect('/console?tab=queue&err=toomuch');
   }
-  if (type === 'paid' && ex.kind !== 'refund_payable') redirect('/console?tab=queue&err=invalid');
+  if ((type === 'paid' || type === 'cancel_refund') && ex.kind !== 'refund_payable') redirect('/console?tab=queue&err=invalid');
+  if (type === 'paid' && !p.data.ref) redirect('/console?tab=queue&err=ref');
+  if (type === 'cancel_refund' && (p.data.note?.length ?? 0) < 5) redirect('/console?tab=queue&err=reason');
+  const before = ex.status;
   const by = actorName(s);
   const extra = { by, ...(p.data.note ? { note: p.data.note } : {}) };
   const action: Action = type === 'apply' ? { type, exId, bid: bid as string, ...extra }
@@ -75,15 +82,18 @@ export async function opsDecision(fd: FormData): Promise<void> {
     : { type, exId, ...extra };
   await appendAction(L.conn, L.book.id, action);
   const after = await loadState({ bookId });
-  const je = after.S.exById.get(exId)?.resolution?.je;
+  const result = after.S.exById.get(exId);
   revalidatePath('/', 'layout');
-  redirect('/console?tab=queue&done=' + encodeURIComponent(je || type));
+  // The engine ignores a decision that doesn't fit the item. Say so, instead of reporting success.
+  if (!result || result.status === before) redirect('/console?tab=queue&err=nochange');
+  redirect('/console?tab=queue&done=' + encodeURIComponent(result.resolution?.je || type));
 }
 
 export type ProofResult = { ok: boolean; msg: string } | null;
 
-// The proof trials are open to visitors: they only re-send stored files or attempt writes the database refuses.
+// Diagnostic mutations require staff authorization, even when called without the page.
 export async function proofReplay(): Promise<ProofResult> {
+  await requireOps('/proof');
   const L = await loadView();
   const r = await dbReplay(L);
   return {
@@ -93,6 +103,7 @@ export async function proofReplay(): Promise<ProofResult> {
 }
 
 export async function proofUnbalanced(): Promise<ProofResult> {
+  await requireOps('/proof');
   const L = await loadView();
   const e = tryUnbalanced(L.S);
   const d = await dbTryUnbalanced(L.conn, L.book.id, L.S.today);
@@ -100,6 +111,7 @@ export async function proofUnbalanced(): Promise<ProofResult> {
 }
 
 export async function proofEdit(): Promise<ProofResult> {
+  await requireOps('/proof');
   const L = await loadView();
   return dbTryEdit(L.conn, L.book.id);
 }

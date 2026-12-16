@@ -1,26 +1,17 @@
 'use server';
 import { headers } from 'next/headers';
 import { z } from 'zod';
+import { allowAttempt } from '@/lib/auth/limit';
 import { hashSecret } from '@/lib/auth/password';
 import type { FormKey } from '@/lib/content/forms';
 import { createApplication } from '@/lib/db/applications';
 import { getConn } from '@/lib/db/client';
 import { currentBook } from '@/lib/db/store';
 import { isMobile, normPhone } from '@/lib/engine';
+import { clientIp } from '@/lib/security/settings';
 
 /** error is a message key, so the form shows it in the applicant's language. */
 export type ApplyState = { ok?: boolean; error?: FormKey };
-
-// A public form: at most 5 applications per address per hour, per server process.
-const g = globalThis as unknown as { __hisaabApply?: Map<string, number[]> };
-function tooMany(ip: string): boolean {
-  const m = (g.__hisaabApply ??= new Map());
-  const recent = (m.get(ip) ?? []).filter((t: number) => t > Date.now() - 3600_000);
-  m.set(ip, recent);
-  if (recent.length >= 5) return true;
-  recent.push(Date.now());
-  return false;
-}
 
 const Rupees = (key: FormKey, min: number, max: number) =>
   z.string(key).transform(v => (v.replace(/[,\s]/g, '') ? Number(v.replace(/[,\s]/g, '')) : NaN)).pipe(z.number(key).int(key).min(min, key).max(max, key));
@@ -50,8 +41,9 @@ export async function submitApplication(_prev: ApplyState, fd: FormData): Promis
   const refPhone = p.data.refPhone ? normPhone(p.data.refPhone) : '';
   if (refPhone && !isMobile(refPhone)) return { error: 'eRefPhone' };
   const h = await headers();
-  if (tooMany((h.get('x-forwarded-for') ?? '').split(',')[0].trim() || 'local')) return { error: 'eTooMany' };
   const conn = await getConn();
+  const ip = clientIp(h) ?? 'shared';
+  if (!await allowAttempt(conn, 'apply-phone:' + phone, 3, 3600) || !await allowAttempt(conn, 'apply-ip:' + ip, ip === 'shared' ? 100 : 5, 3600)) return { error: 'eTooMany' };
   const book = await currentBook(conn);
   const r = await createApplication(conn, book.id, {
     name: p.data.name, phone, work: p.data.work, city: p.data.city, ch: p.data.ch, amount: p.data.amount * 100, weeks: p.data.weeks,

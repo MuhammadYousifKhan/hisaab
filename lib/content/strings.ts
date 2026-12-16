@@ -1,7 +1,7 @@
 // Borrower-facing strings in English and Urdu (ported from the prototype).
 export const T = {
     en: {
-      greet: 'Salam, {name}', tabHome: 'Home', tabPay: 'Payments', tabRec: 'My record', tabHelp: 'Report',
+      greet: 'Salam, {name}', tabHome: 'Summary', tabPay: 'Payments', tabRec: 'My Record', tabHelp: 'Report',
       owe: 'You still owe', paidSoFar: 'Paid so far', loanTotal: 'Total to repay', meter: '{pct}% of your loan is paid',
       onWayNote: '{amt} of what you paid is still on its way to the lender. It already counts.',
       overdueTitle: 'Installment not received', overdueRow: '#{no} · due {date} · {amt} left', overdueHelp: 'Already paid? Tell us',
@@ -36,7 +36,19 @@ export const T = {
       schTitle: 'My schedule', schDue: 'Due', schAmt: 'Amount', schPaid: 'Paid', schLeft: 'Left',
       shareTitle: 'Share a checked record',
       shareLead: 'Another lender can open this link to see your repayment record, checked against this lender’s books at the moment they open it. Only your first name, loan size and payment record are shown.',
-      shareCopy: 'Copy link', shareCopied: 'Link copied', verifyLine: 'Check it here: {url}'
+      shareCopy: 'Copy link', shareCopied: 'Link copied', verifyLine: 'Check it here: {url}',
+      eMany: 'You have sent many reports. Try again in an hour.', eDup: 'You already reported this transaction. The team is looking at it.',
+      termsTitle: 'My loan terms', rateYear: 'A year', rateMonth: 'A month', rateWeek: 'A week', serviceCharge: 'Service charge', amountLent: 'Amount borrowed',
+      methodFlat: 'Flat rate: interest is charged on the full amount borrowed.', methodDeclining: 'Declining balance: interest is charged only on what you still owe.', methodNone: 'A fixed service charge. There is no interest.',
+      freqWeekly: 'You pay every week.', freqMonthly: 'You pay every month.',
+      lfNone: 'There is no late fee on this loan.', lfFlat: 'A late fee of {amt} can be charged for a missed installment, after {days} days.', lfPercent: 'A late fee of {pct}% of the unpaid installment can be charged, after {days} days.',
+      payoffTitle: 'Pay off your loan early', payoffAmount: 'Today it would take', payoffSave: 'You would save {amt} of interest.', payoffFull: 'This is the full amount still owed.',
+      payoffMore: 'After your saved credit, pay {amt} more, then ask the lender to close your loan.', payoffReady: 'Your saved credit covers it. Ask the lender to close your loan.', payoffNote: 'This figure is for today. It can change tomorrow.',
+      planTitle: 'Changes to your repayment plan', planRestructure: 'New plan: {n} installments left, the next due {date}.', planPrepay: 'Early repayment of {amt}.', planSettle: 'Loan paid off early with {amt}.', planWaive: '{amt} of charges forgiven.', planSaved: 'Interest saved: {amt}.',
+      refundsTitle: 'Your refunds', refundWaiting: '{amt} is waiting to be paid to you', refundDone: '{amt} was paid to you on {date}', voucher: 'Download voucher',
+      docsTitle: 'My documents', docStatement: 'Download statement', docSchedule: 'Download schedule', receipt: 'Download receipt',
+      schParts: 'Principal {p} · interest and charges {c}', rowEarly: 'Early', rowBack: 'Due back', lgClosed: 'Replaced', reasonLine: 'Reason: {note}',
+      recChanged: 'The lender changed this repayment plan {n} time(s), moving {m} missed installment(s).'
     },
     ur: {
       greet: 'السلام علیکم، {name}', tabHome: 'خلاصہ', tabPay: 'ادائیگیاں', tabRec: 'میرا ریکارڈ', tabHelp: 'شکایت',
@@ -74,7 +86,19 @@ export const T = {
       schTitle: 'میری اقساط کا شیڈول', schDue: 'آخری تاریخ', schAmt: 'رقم', schPaid: 'ادا شدہ', schLeft: 'باقی',
       shareTitle: 'تصدیق شدہ ریکارڈ شیئر کریں',
       shareLead: 'کوئی دوسرا ادارہ یہ لنک کھول کر آپ کا ادائیگی کا ریکارڈ دیکھ سکتا ہے، جو اسی وقت اس ادارے کے کھاتے سے جانچا جاتا ہے۔ صرف آپ کا پہلا نام، قرض کی رقم اور ادائیگی کا ریکارڈ دکھایا جاتا ہے۔',
-      shareCopy: 'لنک کاپی کریں', shareCopied: 'لنک کاپی ہو گیا', verifyLine: 'یہاں جانچیں: {url}'
+      shareCopy: 'لنک کاپی کریں', shareCopied: 'لنک کاپی ہو گیا', verifyLine: 'یہاں جانچیں: {url}',
+      eMany: 'آپ بہت سی شکایات بھیج چکے ہیں۔ ایک گھنٹے بعد دوبارہ کوشش کریں۔', eDup: 'آپ یہ ٹرانزیکشن پہلے ہی بتا چکے ہیں۔ ٹیم اسے دیکھ رہی ہے۔',
+      termsTitle: 'میرے قرض کی شرائط', rateYear: 'سالانہ', rateMonth: 'ماہانہ', rateWeek: 'ہفتہ وار', serviceCharge: 'سروس چارج', amountLent: 'قرض کی رقم',
+      methodFlat: 'فلیٹ ریٹ: سود پوری قرض رقم پر لگتا ہے۔', methodDeclining: 'گھٹتا ہوا بیلنس: سود صرف باقی رقم پر لگتا ہے۔', methodNone: 'ایک مقررہ سروس چارج ہے۔ کوئی سود نہیں۔',
+      freqWeekly: 'آپ ہر ہفتے ادائیگی کرتے ہیں۔', freqMonthly: 'آپ ہر مہینے ادائیگی کرتے ہیں۔',
+      lfNone: 'اس قرض پر تاخیر کی کوئی فیس نہیں۔', lfFlat: 'قسط چھوٹنے پر {days} دن بعد {amt} تاخیر کی فیس لگ سکتی ہے۔', lfPercent: '{days} دن بعد باقی قسط کا {pct}% تاخیر کی فیس لگ سکتی ہے۔',
+      payoffTitle: 'قرض وقت سے پہلے ختم کریں', payoffAmount: 'آج یہ رقم درکار ہو گی', payoffSave: 'آپ کے {amt} سود کی بچت ہو گی۔', payoffFull: 'یہ باقی ساری رقم ہے۔',
+      payoffMore: 'آپ کے محفوظ کریڈٹ کے علاوہ مزید {amt} ادا کریں، پھر ادارے سے قرض ختم کرنے کو کہیں۔', payoffReady: 'آپ کا محفوظ کریڈٹ کافی ہے۔ ادارے سے قرض ختم کرنے کو کہیں۔', payoffNote: 'یہ رقم آج کے لیے ہے۔ کل بدل سکتی ہے۔',
+      planTitle: 'ادائیگی کے منصوبے میں تبدیلیاں', planRestructure: 'نیا منصوبہ: {n} اقساط باقی، اگلی {date} کو۔', planPrepay: '{amt} کی پیشگی ادائیگی۔', planSettle: '{amt} سے قرض وقت سے پہلے ختم ہوا۔', planWaive: '{amt} کے چارجز معاف ہوئے۔', planSaved: 'سود کی بچت: {amt}۔',
+      refundsTitle: 'آپ کو واپس ہونے والی رقم', refundWaiting: '{amt} آپ کو ادا ہونا باقی ہیں', refundDone: '{date} کو {amt} آپ کو ادا کیے گئے', voucher: 'واؤچر ڈاؤن لوڈ کریں',
+      docsTitle: 'میری دستاویزات', docStatement: 'اسٹیٹمنٹ ڈاؤن لوڈ کریں', docSchedule: 'شیڈول ڈاؤن لوڈ کریں', receipt: 'رسید ڈاؤن لوڈ کریں',
+      schParts: 'اصل رقم {p} · سود اور چارجز {c}', rowEarly: 'پیشگی', rowBack: 'واجب', lgClosed: 'تبدیل شدہ', reasonLine: 'وجہ: {note}',
+      recChanged: 'ادارے نے یہ منصوبہ {n} بار بدلا اور {m} چھوٹی ہوئی اقساط آگے منتقل کیں۔'
     }
   } as const;
 

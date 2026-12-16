@@ -1,6 +1,7 @@
 // Channel webhooks: POST /api/channels/{easypaisa|jazzcash|raast|agent} with "Authorization: Bearer <INGEST_TOKEN>".
 // The body is one payload, or an array of up to 500 (an agent network's daily file). Every payload is stored
 // exactly as received in the live book; the response says whether each was accepted, a repeat, or quarantined.
+import { boundedJson } from '@/lib/ingest/body';
 import { NextResponse } from 'next/server';
 import { SLUG_TO_CH } from '@/lib/ingest/payloads';
 import { ingestPayments, tokenOk } from '@/lib/ingest/ingest';
@@ -17,7 +18,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ channel: strin
   const ch = SLUG_TO_CH[channel.toLowerCase()];
   if (!ch) return NextResponse.json({ error: 'Unknown channel "' + channel + '". Use easypaisa, jazzcash, raast or agent.' }, { status: 404 });
   let body: unknown;
-  try { body = await req.json(); } catch { return NextResponse.json({ error: 'The body must be JSON.' }, { status: 400 }); }
+  try { body = await boundedJson(req); } catch { return NextResponse.json({ error: 'The body must be JSON.' }, { status: 400 }); }
   const list = Array.isArray(body) ? body : [body];
   if (!list.length || list.length > 500) return NextResponse.json({ error: 'Send between 1 and 500 payloads.' }, { status: 400 });
   if (!list.every(isObj)) return NextResponse.json({ error: 'Each payload must be a JSON object.' }, { status: 400 });

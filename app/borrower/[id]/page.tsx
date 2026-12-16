@@ -4,17 +4,25 @@ import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
 import CopySummary from '@/components/CopySummary';
+import PageHeader from '@/components/PageHeader';
 import PersonaSelect from '@/components/PersonaSelect';
 import ReportForm, { type ReportStrings } from '@/components/ReportForm';
 import { Money, Pill } from '@/components/ui';
-import { loadView, requireBorrowerView } from '@/lib/auth/viewer';
-import { CH, REASON_UR, appliedInfo, borrowerSummary, explain, fmtDate, fmtNum, fmtRs, hhmm } from '@/lib/engine';
+import { getSession, loadView, requireBorrowerView } from '@/lib/auth/viewer';
+import { CH, REASON_UR, appliedInfo, borrowerSummary, countsInRecord, explain, fmtDate, fmtNum, fmtRs, hhmm } from '@/lib/engine';
+import { nominalRates } from '@/lib/loans/calculate';
+import { settlementQuote } from '@/lib/loans/schedule';
+import { listRefunds } from '@/lib/payments/history';
 import type { BorrowerSummary, Ch, Entry, Exception, Lang, State, Txn } from '@/lib/engine';
 import { CITY_UR, parseLang, tr, ts, type StrKey } from '@/lib/i18n';
 import { recordCode } from '@/lib/record';
+import { publicOrigin } from '@/lib/security/settings';
+import { PAGE } from '@/lib/ui/pages';
 
 export const dynamic = 'force-dynamic';
-export const metadata: Metadata = { title: 'Borrower app' };
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: (await getSession())?.role === 'ops' ? PAGE.borrowerView : PAGE.myLoan };
+}
 
 type Tab = 'home' | 'pay' | 'rec' | 'help';
 const TABS: [Tab, StrKey][] = [['home', 'tabHome'], ['pay', 'tabPay'], ['rec', 'tabRec'], ['help', 'tabHelp']];
@@ -39,12 +47,16 @@ export default async function BorrowerPage({ params, searchParams }: { params: P
     const s = q.toString();
     return '/borrower/' + (o.bid ?? bid) + (s ? '?' + s : '');
   };
-  const h = await headers();
-  const origin = (h.get('x-forwarded-proto') ?? 'http') + '://' + (h.get('x-forwarded-host') ?? h.get('host') ?? 'localhost:3000');
+  const origin = publicOrigin(await headers());
   const ctx: Ctx = { S, sum, lang, href, bookId: book.id, verifyUrl: origin + '/verify/' + recordCode(book.id, bid) };
 
   return (
-    <>
+    <div className="page">
+      <div className="b-head" dir={ur && !staff ? 'rtl' : 'ltr'} lang={ur && !staff ? 'ur' : 'en'}>
+        <PageHeader title={staff ? PAGE.borrowerView : ur ? 'میرا قرض' : PAGE.myLoan}
+          back={staff ? { href: '/borrowers', label: PAGE.borrowers } : undefined}
+          description={staff ? 'What ' + b.name + ' sees after signing in.' : undefined} />
+      </div>
       <div className="b-grid">
         <div className="phone-col">
           {staff && <PersonaSelect current={bid} lang={lang} options={S.borrowers.map(x => ({ id: x.id, label: x.name + ' · ' + x.id }))} />}
@@ -54,7 +66,7 @@ export default async function BorrowerPage({ params, searchParams }: { params: P
                 <span className="avatar" aria-hidden="true">{initials(b.name)}</span>
                 <div className="who">
                   <div className="hi">{ts(lang, 'greet', { name: ur ? b.ur : b.name.split(' ')[0] })}</div>
-                  <div className="work">{ur ? b.workUr : b.work} · {ur ? CITY_UR[b.city] || b.city : b.city}</div>
+                  <div className="work">{[ur ? b.workUr : b.work, ur ? CITY_UR[b.city] || b.city : b.city].filter(Boolean).join(' · ')}</div>
                 </div>
                 <div className="lang" role="group" aria-label="Language">
                   <Link href={href({ lang: 'en' })} lang="en" aria-current={!ur ? 'true' : undefined} scroll={false}>EN</Link>
@@ -74,7 +86,7 @@ export default async function BorrowerPage({ params, searchParams }: { params: P
           </div>
         </div>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -130,6 +142,8 @@ function Home({ c, showAll }: { c: Ctx; showAll: boolean }) {
           </section>
         );
       })()}
+      <Payoff c={c} />
+      <Refunds c={c} />
       {sum.est ? (
         <section className="card est">
           <span className="est-tag"><span aria-hidden="true">≈</span> {ts(lang, 'estTag')}</span>
@@ -147,7 +161,91 @@ function Home({ c, showAll }: { c: Ctx; showAll: boolean }) {
           <Link className="linkbtn" href={showAll ? c.href({}) : c.href({}) + (c.href({}).includes('?') ? '&' : '?') + 'all=1'} scroll={false}>{showAll ? ts(lang, 'seeLess') : ts(lang, 'seeAll')}</Link>
         )}
       </section>
+      <PlanChanges c={c} />
+      <Terms c={c} />
     </>
+  );
+}
+
+/** What it would take to close the loan today, with any interest saving. */
+function Payoff({ c }: { c: Ctx }) {
+  const { S, sum, lang } = c;
+  if (!sum.loan || sum.owed <= 0) return null;
+  const q = settlementQuote(sum.loan, sum.insts, S.today);
+  const more = q.payoff - Math.max(0, sum.credit);
+  return (
+    <section className="card">
+      <h3>{ts(lang, 'payoffTitle')}</h3>
+      <div className="row"><span>{ts(lang, 'payoffAmount')}</span><b className="next-amt"><Money v={q.payoff} lang={lang} /></b></div>
+      <p className="muted">{q.rebate ? tr(lang, 'payoffSave', { amt: <Money v={q.rebate} lang={lang} /> }) : ts(lang, 'payoffFull')}</p>
+      <p>{more > 0 ? tr(lang, 'payoffMore', { amt: <Money v={more} lang={lang} /> }) : ts(lang, 'payoffReady')}</p>
+      <p className="est-note">{ts(lang, 'payoffNote')}</p>
+    </section>
+  );
+}
+
+function Refunds({ c }: { c: Ctx }) {
+  const { S, sum, lang } = c;
+  const list = listRefunds(S, sum.b.id).filter(r => r.status === 'due' || r.status === 'paid');
+  if (!list.length) return null;
+  return (
+    <section className="card">
+      <h3>{ts(lang, 'refundsTitle')}</h3>
+      <ul className="plain">
+        {list.slice(0, 5).map(r => (
+          <li key={r.id}>
+            <Pill cls={r.status === 'paid' ? 'good' : 'warn'} icon={r.status === 'paid' ? '✓' : '↩'}>
+              {r.status === 'paid' ? tr(lang, 'refundDone', { amt: <Money v={r.amount} lang={lang} />, date: fmtDate(r.paidDay ?? r.day, lang) }) : tr(lang, 'refundWaiting', { amt: <Money v={r.amount} lang={lang} /> })}
+            </Pill>
+            {r.status === 'paid' && <> <a className="linkbtn" href={'/api/statements/' + sum.b.id + '?voucher=' + encodeURIComponent(r.id)}>{ts(lang, 'voucher')}</a></>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function PlanChanges({ c }: { c: Ctx }) {
+  const { S, sum, lang } = c;
+  const list = S.servicing.filter(e => e.bid === sum.b.id && (e.op === 'restructure' || e.op === 'prepay' || e.op === 'settle' || e.op === 'waive')).slice().reverse();
+  if (!list.length) return null;
+  const money = (v: number) => <Money v={v} lang={lang} />;
+  return (
+    <section className="card">
+      <h3>{ts(lang, 'planTitle')}</h3>
+      <ol className="timeline">
+        {list.map(e => (
+          <li key={e.id}>
+            <span className="when">{fmtDate(e.day, lang, true)}</span>
+            <p>
+              {e.op === 'restructure' ? tr(lang, 'planRestructure', { n: e.after?.remaining ?? 0, date: fmtDate(e.after?.nextDue ?? e.day, lang, true) })
+                : tr(lang, e.op === 'settle' ? 'planSettle' : e.op === 'waive' ? 'planWaive' : 'planPrepay', { amt: money(e.amount) })}
+              {e.rebate > 0 && <> {tr(lang, 'planSaved', { amt: money(e.rebate) })}</>}
+            </p>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+/** The agreed terms, including the rate stated per year, month and week. */
+function Terms({ c }: { c: Ctx }) {
+  const { sum, lang } = c;
+  const loan = sum.loan!;
+  const t = loan.terms, r = t ? nominalRates(t.annualBps) : null, fee = t?.lateFee;
+  const stat = (v: string, k: StrKey) => <div className="stat"><b className="num">{v}</b><span>{ts(lang, k)}</span></div>;
+  return (
+    <section className="card terms">
+      <h3>{ts(lang, 'termsTitle')}</h3>
+      {r && <div className="stats rates">{stat(r.annual.toFixed(2) + '%', 'rateYear')}{stat(r.monthly.toFixed(3) + '%', 'rateMonth')}{stat(r.weekly.toFixed(3) + '%', 'rateWeek')}</div>}
+      <p>{ts(lang, !t ? 'methodNone' : t.method === 'flat' ? 'methodFlat' : 'methodDeclining')} {t && ts(lang, t.frequency === 'monthly' ? 'freqMonthly' : 'freqWeekly')}</p>
+      <div className="owe-row"><span>{ts(lang, 'amountLent')}</span><b><Money v={loan.principal} lang={lang} /></b></div>
+      {!t && <div className="owe-row"><span>{ts(lang, 'serviceCharge')}</span><b><Money v={loan.fee} lang={lang} /></b></div>}
+      <p className="muted small">
+        {!fee ? ts(lang, 'lfNone') : fee.kind === 'flat' ? tr(lang, 'lfFlat', { amt: <Money v={fee.value} lang={lang} />, days: fee.graceDays }) : tr(lang, 'lfPercent', { pct: fee.value / 100, days: fee.graceDays })}
+      </p>
+    </section>
   );
 }
 
@@ -169,7 +267,7 @@ function Change({ e, bid, lang }: { e: Entry; bid: string; lang: Lang }) {
   return (
     <li>
       <span className="when">{fmtDate(e.day, lang)}</span>
-      <span className="what">{explain(e, lang)}{extras.length > 0 && <><br /><span className="muted">{extras.map((x, i) => <span key={i}>{i ? ' · ' : ''}{x}</span>)}</span></>}</span>
+      <span className="what">{explain(e, lang)}{e.params.note && ['LATE_FEE', 'CHARGE_WAIVED', 'RESTRUCTURE_INTEREST'].includes(e.reason) && <><br /><span className="reason">{ts(lang, 'reasonLine', { note: e.params.note })}</span></>}{extras.length > 0 && <><br /><span className="muted">{extras.map((x, i) => <span key={i}>{i ? ' · ' : ''}{x}</span>)}</span></>}</span>
       {delta}
     </li>
   );
@@ -228,6 +326,7 @@ function Payments({ c }: { c: Ctx }) {
               <Pill cls={cls} icon={icon}>{ts(lang, key)}</Pill>
             </div>
             <ol className="journey">{steps}</ol>
+            {p.state === 'applied' && p.borrowerId === sum.b.id && <a className="linkbtn" href={'/api/statements/' + sum.b.id + '?receipt=' + encodeURIComponent(p.tid)}>{ts(lang, 'receipt')}</a>}
           </article>
         );
       })}
@@ -264,7 +363,7 @@ function Record({ c }: { c: Ctx }) {
       <section className="card">
         <h3>{ts(lang, 'recGrid')}</h3>
         <div className="sq-grid">
-          {sum.insts.map(i => {
+          {sum.insts.filter(countsInRecord).map(i => {
             const cls = SQ[i.status];
             return <span key={i.id} className={'sq ' + cls} title={'#' + i.no + ' · ' + fmtDate(i.due, lang) + ' · ' + ts(lang, LBL[cls])}><span className="num">{i.no}</span></span>;
           })}
@@ -274,6 +373,7 @@ function Record({ c }: { c: Ctx }) {
           <span><i className="open" />{ts(lang, 'lgOpen')}</span><span><i className="future" />{ts(lang, 'lgFuture')}</span>
         </div>
         <p className="est-note">{ts(lang, 'recNote')}</p>
+        {r.restructures > 0 && <p className="est-note">{ts(lang, 'recChanged', { n: r.restructures, m: r.rescheduledPastDue })}</p>}
       </section>
       {sum.insts.length > 0 && (
         <section className="card">
@@ -287,17 +387,24 @@ function Record({ c }: { c: Ctx }) {
                   const pill = i.status === 'ontime' ? 'good' : i.status === 'late' ? 'warn' : i.status === 'overdue' ? 'crit' : 'neutral';
                   return (
                     <tr key={i.id}>
-                      <td className="num">{i.no}</td>
+                      <td className="num">{i.kind ? ts(lang, i.kind === 'prepayment' ? 'rowEarly' : 'rowBack') : i.no}</td>
                       <td className="nw">{fmtDate(i.due, lang)}</td>
-                      <td className="n"><Money v={i.amount} lang={lang} /></td>
+                      <td className="n"><Money v={i.amount} lang={lang} /><br /><span className="muted small">{ts(lang, 'schParts', { p: fmtRs(i.principal, lang), c: fmtRs(i.amount - i.principal, lang) })}</span></td>
                       <td className="n">{i.paid >= i.amount ? '—' : <Money v={i.amount - i.paid} lang={lang} />}</td>
-                      <td><Pill cls={pill} icon={i.paid >= i.amount ? '✓' : i.status === 'overdue' ? '!' : '◷'}>{i.status === 'today' ? ts(lang, 'dueToday') : ts(lang, LBL[cls])}</Pill></td>
+                      <td><Pill cls={i.closed ? 'neutral' : pill} icon={i.closed ? '↻' : i.paid >= i.amount ? '✓' : i.status === 'overdue' ? '!' : '◷'}>{i.closed ? ts(lang, 'lgClosed') : i.status === 'today' ? ts(lang, 'dueToday') : ts(lang, LBL[cls])}</Pill></td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
           </div>
+        </section>
+      )}
+      {sum.loan && (
+        <section className="card">
+          <h3>{ts(lang, 'docsTitle')}</h3>
+          <a className="btn ghost" href={'/api/statements/' + sum.b.id}>{ts(lang, 'docStatement')}</a>
+          <a className="btn ghost" href={'/api/statements/' + sum.b.id + '?format=schedule'}>{ts(lang, 'docSchedule')}</a>
         </section>
       )}
       <section className="card">
@@ -336,7 +443,7 @@ function Help({ c }: { c: Ctx }) {
   const ur = lang === 'ur';
   const strings: ReportStrings = {
     fCh: ts(lang, 'fCh'), fAmt: ts(lang, 'fAmt'), fDate: ts(lang, 'fDate'), fTid: ts(lang, 'fTid'), fTidHint: ts(lang, 'fTidHint'),
-    fSend: ts(lang, 'fSend'), eTid: ts(lang, 'eTid'), eAmt: ts(lang, 'eAmt'), sent: ts(lang, 'sent'),
+    fSend: ts(lang, 'fSend'), eTid: ts(lang, 'eTid'), eAmt: ts(lang, 'eAmt'), eMany: ts(lang, 'eMany'), eDup: ts(lang, 'eDup'), sent: ts(lang, 'sent'),
     eOther: ur ? 'کچھ غلط ہو گیا۔ دوبارہ کوشش کریں۔' : 'Something went wrong. Please try again.', sending: ur ? 'بھیجا جا رہا ہے…' : 'Sending…',
   };
   const days = Array.from({ length: 14 }, (_, k) => S.today - k).map(d => ({ v: d, label: fmtDate(d, lang) + (d === S.today ? ' · ' + ts(lang, 'today') : '') }));

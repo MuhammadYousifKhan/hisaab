@@ -94,7 +94,7 @@ export function SandboxForm() {
             {r.steps.map(x => <li key={x.label}><span className={'pill ' + (x.ok ? 'good' : 'crit')}>{x.ok ? '✓' : '✕'}</span><span>{x.label}</span><span className="mono muted small">{x.detail}</span></li>)}
           </ul>
           <p className="small">Sandbox borrowers (PIN {'1234'}): {r.borrowers.map(b => b.id + ' ' + b.phone).join(' · ')}</p>
-          <p className="small"><a href="/console?tab=queue">Open the review queue</a> · <a href="/proof">Open Proof</a></p>
+          <p className="small"><a href="/console?tab=queue">Open the review queue</a> · <a href="/proof">Open the audit</a></p>
         </>
       )}
     </form>

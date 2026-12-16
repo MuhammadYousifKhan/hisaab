@@ -1,14 +1,16 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import PageHeader from '@/components/PageHeader';
 import ProofButtons from '@/components/ProofButtons';
 import { Pill } from '@/components/ui';
-import { getSession, loadView } from '@/lib/auth/viewer';
+import { requireOps, loadView } from '@/lib/auth/viewer';
 import { dbChecks } from '@/lib/db/store';
 import { fmtRs, runChecks, stateCoverage, traceChecks, trialBalance } from '@/lib/engine';
 import { STATE_SVG } from '@/lib/content/stateSvg';
+import { PAGE } from '@/lib/ui/pages';
 
 export const dynamic = 'force-dynamic';
-export const metadata: Metadata = { title: 'Proof' };
+export const metadata: Metadata = { title: PAGE.audit };
 
 function Check({ c }: { c: { title: string; detail: string; pass: boolean; value: string } }) {
   return (
@@ -21,7 +23,7 @@ function Check({ c }: { c: { title: string; detail: string; pass: boolean; value
 }
 
 export default async function ProofPage() {
-  const session = await getSession();
+  const session = await requireOps('/proof');
   const L = await loadView(session);
   const { S } = L;
   const staff = session?.role === 'ops';
@@ -36,28 +38,28 @@ export default async function ProofPage() {
   const tb = trialBalance(S);
   const dr = tb.reduce((s, a) => s + Math.max(0, a.bal), 0), cr = tb.reduce((s, a) => s + Math.max(0, -a.bal), 0);
   return (
-    <>
+    <div className="page">
+      <PageHeader title={PAGE.audit} icon="audit" description="Whether the books balance and every rupee can be traced. Recomputed on every visit from everything stored." />
       <section className="panel proof-head">
         <div>
           <h2>{pass} of {all.length} checks pass</h2>
           <p className="muted">
             {seen.length} of {states.length} exceptional payment states seen in this book, {mishandled.length ? <b className="err">{mishandled.length} mishandled</b> : 'every one handled as designed'}.
-            Recomputed on every visit from everything stored.
           </p>
           {S.ledger.entries.length === 0 && <p className="err">Nothing has been recorded yet, so these checks have nothing to test. Staff can load sandbox transactions from the Simulator.</p>}
         </div>
         <ProofButtons />
       </section>
 
-      <h3 className="mt" style={{ marginBottom: 8 }}>Ledger consistency</h3>
-      <div className="checks" style={{ marginTop: 0 }}>{ledger.map(c => <Check key={c.title} c={c} />)}</div>
-      <h3 className="mt" style={{ marginBottom: 8 }}>Traceability</h3>
-      <div className="checks" style={{ marginTop: 0 }}>{trace.map(c => <Check key={c.title} c={c} />)}</div>
-      <h3 className="mt" style={{ marginBottom: 8 }}>Database</h3>
-      <div className="checks" style={{ marginTop: 0 }}>{db.map(c => <Check key={c.title} c={c} />)}</div>
+      {([['Ledger consistency', ledger], ['Traceability', trace], ['Database', db]] as const).map(([title, checks]) => (
+        <section key={title}>
+          <h2 className="section-title">{title}</h2>
+          <div className="checks" style={{ marginTop: 0 }}>{checks.map(c => <Check key={c.title} c={c} />)}</div>
+        </section>
+      ))}
 
-      <section className="panel mt">
-        <h3>Exceptional payment states</h3>
+      <section className="panel">
+        <h2>Exceptional payment states</h2>
         <p className="muted small" style={{ marginBottom: 10 }}>Each state is checked against the ledger: what should have been posted was, and nothing else.</p>
         <div className="tbl-wrap">
           <table>
@@ -77,12 +79,12 @@ export default async function ProofPage() {
         </div>
       </section>
 
-      <section className="panel mt">
-        <h3>Payment states</h3>
+      <section className="panel">
+        <h2>Payment states</h2>
         <div dangerouslySetInnerHTML={{ __html: STATE_SVG }} />
       </section>
-      <section className="panel mt">
-        <h3>Trial balance</h3>
+      <section className="panel">
+        <h2>Trial balance</h2>
         <div className="tbl-wrap">
           <table>
             <thead><tr><th>Account</th><th>Type</th><th className="n">Debit</th><th className="n">Credit</th></tr></thead>
@@ -93,6 +95,6 @@ export default async function ProofPage() {
           </table>
         </div>
       </section>
-    </>
+    </div>
   );
 }

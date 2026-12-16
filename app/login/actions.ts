@@ -1,30 +1,21 @@
 'use server';
+import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
+import { allowAttempt, clearAttempts } from '@/lib/auth/limit';
 import { expiresIn } from '@/lib/auth/session';
 import type { FormKey } from '@/lib/content/forms';
 import { clearSession, safeNext, setSession } from '@/lib/auth/viewer';
 import { applicationFor } from '@/lib/db/applications';
-import { checkBorrowerPin, checkStaff } from '@/lib/db/people';
+import { DEFAULT_OPS, getConn } from '@/lib/db/client';
+import { demoLoginId, ensureDemoAccount } from '@/lib/db/demo';
+import { checkBorrowerPin, checkStaff, pinVersion } from '@/lib/db/people';
 import { loadState } from '@/lib/db/store';
 import { isMobile, normPhone } from '@/lib/engine';
+import { clientIp } from '@/lib/security/settings';
 
 /** error is a message key (shown in the viewer's language); m is minutes left on a lock. */
 export type LoginState = { error?: FormKey; m?: number };
-
-// Sign-in attempts per staff username, per server process: at most 5 wrong passwords in 5 minutes.
-// (Borrower PINs are limited in the database.)
-const g = globalThis as unknown as { __hisaabStaffTries?: Map<string, { n: number; until: number }> };
-function staffLocked(u: string): number {
-  const t = (g.__hisaabStaffTries ??= new Map()).get(u);
-  return t && t.n >= 5 && t.until > Date.now() ? Math.ceil((t.until - Date.now()) / 60000) : 0;
-}
-function staffFailed(u: string) {
-  const m = (g.__hisaabStaffTries ??= new Map());
-  const t = m.get(u);
-  const fresh = !t || t.until < Date.now();
-  m.set(u, { n: fresh ? 1 : t.n + 1, until: fresh ? Date.now() + 5 * 60000 : t.until });
-}
 
 const wrong: LoginState = { error: 'lWrong' };
 const Form = z.object({ id: z.string().trim().min(1).max(60), secret: z.string().min(1).max(200), next: z.string().max(300).optional(), lang: z.string().optional() });
@@ -33,35 +24,45 @@ const Form = z.object({ id: z.string().trim().min(1).max(60), secret: z.string()
 export async function signIn(_prev: LoginState, fd: FormData): Promise<LoginState> {
   const p = Form.safeParse(Object.fromEntries(fd));
   if (!p.success) return { error: 'lEmpty' };
-  const phone = normPhone(p.data.id);
-  const L = await loadState();
+  const id = demoLoginId(p.data.id);
+  const phone = normPhone(id), borrower = isMobile(phone);
+  const identity = borrower ? phone : id.toLowerCase();
+  // Throttle before doing any work for the caller.
+  const conn = await getConn();
+  const ip = clientIp(await headers());
+  if (ip && !(await allowAttempt(conn, 'login-ip:' + ip, 30, 900))) return { error: 'lStaffLocked', m: 15 };
+  if (!(await allowAttempt(conn, 'login:' + identity))) return { error: 'lStaffLocked', m: 5 };
+  // Borrower locks get longer each time; staff accounts get a daily ceiling instead.
+  if (!borrower && !(await allowAttempt(conn, 'login-day:' + identity, 60, 86400))) return { error: 'lDayLocked' };
+  await ensureDemoAccount(conn, identity);
+  const L = await loadState({ conn });
 
-  if (isMobile(phone)) {
+  if (borrower) {
+    const secret = p.data.secret.trim();
+    if (!/^\d{4,6}$/.test(secret)) return wrong;
     const b = L.S.borrowers.find(x => normPhone(x.phone) === phone);
-    if (!/^\d{4,6}$/.test(p.data.secret.trim())) return wrong;
     if (!b) {
       // Not a borrower yet: an applicant with the right PIN learns where their application stands.
-      const a = await applicationFor(L.conn, L.book.id, phone, p.data.secret.trim());
+      const a = await applicationFor(conn, L.book.id, phone, secret);
       if (a?.status === 'pending') return { error: 'lPending' };
       if (a?.status === 'declined') return { error: 'lDeclined' };
       return wrong;
     }
-    const r = await checkBorrowerPin(L.conn, L.book, b.id, p.data.secret.trim());
+    const r = await checkBorrowerPin(conn, L.book, b.id, secret);
     if (!r.ok) {
       if (r.reason === 'locked') return { error: 'lLocked', m: r.minutes };
       return wrong;
     }
-    await setSession({ role: 'borrower', bookId: L.book.id, bid: b.id, name: b.name, exp: expiresIn() });
+    await clearAttempts(conn, 'login:' + identity);
+    await setSession({ role: 'borrower', bookId: L.book.id, bid: b.id, name: b.name, exp: expiresIn(), v: await pinVersion(conn, L.book.id, b.id) });
     redirect('/borrower/' + b.id + (p.data.lang === 'ur' ? '?lang=ur' : ''));
   }
 
-  const u = p.data.id.toLowerCase();
-  const locked = staffLocked(u);
-  if (locked) return { error: 'lStaffLocked', m: locked };
-  const s = await checkStaff(L.conn, u, p.data.secret);
-  if (!s) { staffFailed(u); return wrong; }
-  g.__hisaabStaffTries?.delete(u);
-  await setSession({ role: 'ops', staffId: s.id, username: s.username, name: s.name, exp: expiresIn() });
+  const s = await checkStaff(conn, identity, p.data.secret);
+  if (!s) return wrong;
+  await clearAttempts(conn, 'login:' + identity);
+  await clearAttempts(conn, 'login-day:' + identity);
+  await setSession({ role: 'ops', staffId: s.id, username: s.username, name: s.name, exp: expiresIn(), v: s.passVersion, ...(p.data.secret === DEFAULT_OPS.password ? { weak: true } : {}) });
   const next = safeNext(p.data.next);
   redirect(next === '/' ? '/console' : next);
 }

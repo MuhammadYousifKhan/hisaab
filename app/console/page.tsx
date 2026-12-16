@@ -1,14 +1,18 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { opsDecision } from '@/app/actions';
+import Metric, { Metrics } from '@/components/Metric';
+import CountUp from '@/components/motion/CountUp';
+import PageHeader from '@/components/PageHeader';
+import Icon from '@/components/shell/Icon';
 import CollectionsChart from '@/components/CollectionsChart';
 import SubmitButton from '@/components/SubmitButton';
 import { Facts, Pill, Rs } from '@/components/ui';
 import { loadView, requireOps } from '@/lib/auth/viewer';
-import { pendingCount } from '@/lib/db/applications';
+import { DASHBOARD_TABS, PAGE } from '@/lib/ui/pages';
 import Intake from './Intake';
-import People from './People';
 import {
   ACCTS, CH, KIND_LABEL, REASON_LABEL, appliedInfo, bankByDay, channelSummary, claimLeft, dayName, entryById, explain, fmtDate, fmtRs,
   forecastDaily, forecastTotal, hhmm, iso, kpis, maskPhone, txState,
@@ -16,22 +20,27 @@ import {
 import type { Batch, Ch, ChannelRow, Exception, State, Txn } from '@/lib/engine';
 
 export const dynamic = 'force-dynamic';
-export const metadata: Metadata = { title: 'Lender console' };
+export const metadata: Metadata = { title: PAGE.dashboard };
 
-type Tab = 'queue' | 'pay' | 'set' | 'jrn' | 'people' | 'intake';
+type Tab = keyof typeof DASHBOARD_TABS;
 type SP = Record<string, string | string[] | undefined>;
 const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v) ?? '';
 const RULE: Record<string, string> = { R1: 'Loan reference', R2: 'Registered phone', R3: 'Account name', 'Ops review': 'Ops review' };
 
 export default async function ConsolePage({ searchParams }: { searchParams: Promise<SP> }) {
   const sp = await searchParams;
-  const tab: Tab = (['queue', 'pay', 'set', 'jrn', 'people', 'intake'] as const).find(x => x === sp.tab) ?? 'queue';
+  // Borrowers have their own page now; older links still arrive here.
+  if (one(sp.tab) === 'people') {
+    const keep = new URLSearchParams();
+    for (const k of ['empty', 'b', 'done', 'err']) if (one(sp[k])) keep.set(k, one(sp[k]));
+    redirect('/borrowers' + (keep.size ? '?' + keep.toString() : ''));
+  }
+  const tab: Tab = (Object.keys(DASHBOARD_TABS) as Tab[]).find(x => x === sp.tab) ?? 'queue';
   const session = await requireOps('/console' + (sp.tab ? '?tab=' + one(sp.tab) : ''));
   const L = await loadView(session);
   const { S } = L;
   const bookId = L.book.id;
   const TODAY = S.today;
-  const apps = await pendingCount(L.conn, bookId);
   const K = kpis(S), fc = forecastTotal(S, 14);
   const autoPct = K.successN ? Math.round((K.autoN / K.successN) * 100) : 100;
   const openN = S.exceptions.filter(e => e.status !== 'resolved').length;
@@ -45,79 +54,77 @@ export default async function ConsolePage({ searchParams }: { searchParams: Prom
   if (done) {
     const e = /^JE-/.test(done) ? entryById(S, done) : undefined;
     banner = e
-      ? <div className="done" role="status"><Pill cls="good" icon="✓">Posted {e.id}</Pill><span>{REASON_LABEL[e.reason] || e.reason}: {explain(e, 'en')}</span></div>
-      : <div className="done" role="status"><Pill cls="good" icon="✓">Recorded</Pill><span>{done === 'claim' ? 'Claim raised. The item stays open until the money arrives.' : 'Marked as done.'}</span></div>;
+      ? <div className="banner" role="status"><Pill cls="good" icon="✓">Posted {e.id}</Pill><span>{REASON_LABEL[e.reason] || e.reason}: {explain(e, 'en')}</span></div>
+      : <div className="banner" role="status"><Pill cls="good" icon="✓">Recorded</Pill><span>{done === 'claim' ? 'Claim raised. The item stays open until the money arrives.' : 'Marked as done.'}</span></div>;
   } else if (err) {
     const msg: Record<string, string> = {
       borrower: 'Choose a borrower before applying the payment.',
       stale: 'That item was already resolved. The queue below is up to date.',
       claim: 'Choose the open claim this money pays back.',
       toomuch: 'That is more than the claim still owed, so nothing was written.',
+      ref: 'Enter the payout reference before recording a payout.',
+      reason: 'Say why the refund is being cancelled (at least 5 characters).',
+      nochange: 'That decision doesn’t apply to this item, so nothing changed.',
     };
-    banner = <div className="done crit" role="alert">{msg[err] ?? 'That request was not valid, so nothing was written.'}</div>;
+    banner = <div className="banner crit" role="alert">{msg[err] ?? 'That request was not valid, so nothing was written.'}</div>;
   }
 
   return (
-    <>
+    <div className="page">
+      <PageHeader title={PAGE.dashboard} icon="dashboard" description="Money in the bank, money on the way, and what needs a decision."
+        actions={<><Link className="btn ghost" href="/proof"><Icon name="audit" size={18} />Run audit</Link><Link className="btn" href="/console?tab=intake"><Icon name="upload" size={18} />Add payments</Link></>} />
       {banner}
-      <div className="kpis">
-        <Kpi label="Collected in bank" tag="Actual" val={<Rs v={K.bank} />} sub={'after ' + fmtRs(K.fees) + ' channel fees'} />
-        <Kpi label="On the way from channels" tag="Actual" val={<Rs v={K.transit} />} sub={K.overdueTransit ? <Pill cls="crit" icon="!">{fmtRs(K.overdueTransit)} overdue</Pill> : 'normally settles next morning'} />
-        <Kpi label="Pending at banks" tag="Memo" val={<Rs v={K.pending} />} sub={K.pendingN + ' transfer' + (K.pendingN === 1 ? '' : 's') + ', not counted yet'} />
-        <Kpi label="Needs review" val={String(K.open)} sub={fmtRs(K.suspense) + ' held in suspense' + (K.claimed ? ' · ' + K.claimed + ' waiting on channels' : '') + (K.payablesN ? ' · ' + fmtRs(K.payables) + ' to pay out' : '')} />
-        <Kpi label="Matched automatically" val={autoPct + '%'} sub={K.autoN + ' of ' + K.successN + ' channel payments'} />
-      </div>
-      <div className="c-grid">
-        <section className="panel">
-          <div className="row">
-            <h3>Money reaching the bank, per day</h3>
-            <div className="legend"><span><i className="bar" />Settled in bank (actual)</span><span><i className="projk" />Expected payments (projection)</span></div>
-          </div>
-          <CollectionsChart past={past} fc={daily} today={TODAY} />
-          <details>
-            <summary>Show as a table</summary>
-            <div className="tbl-wrap">
-              <table>
-                <thead><tr><th>Day</th><th className="n">Amount</th><th>Kind</th></tr></thead>
-                <tbody>
-                  {past.map(p => <tr key={'a' + p.day}><td className="nw">{dayName(p.day)} {fmtDate(p.day)}</td><td className="n">{fmtRs(p.v)}</td><td>Actual</td></tr>)}
-                  {daily.map(f => <tr key={'p' + f.day}><td className="nw">{dayName(f.day)} {fmtDate(f.day)}</td><td className="n">{fmtRs(f.low)} – {fmtRs(f.high)}</td><td>Projection</td></tr>)}
-                </tbody>
-              </table>
-            </div>
-          </details>
-        </section>
-        <section className="panel fc">
-          <span className="est-tag"><span aria-hidden="true">≈</span> Projection · not guaranteed</span>
-          <h3>Expected payments, {fmtDate(fc.from)} to {fmtDate(fc.to)}</h3>
-          <p className="fc-range"><Rs v={fc.low} /> – <Rs v={fc.high} /></p>
-          <p className="muted">Most likely around <Rs v={fc.mid} /></p>
-          <p className="fc-method">Never added to the actual totals.</p>
-        </section>
-      </div>
-      <nav className="ctabs" aria-label="Console sections">
-        {([['queue', 'Review queue', openN], ['pay', 'Payments', null], ['set', 'Settlements', null], ['jrn', 'Journal', null], ['people', 'Borrowers & loans', apps || null], ['intake', 'Intake', null]] as const).map(([k, l, c]) => (
+      <Metrics>
+        <Metric label="Collected in bank" icon="bank" tone="good" value={<CountUp value={K.bank} format="money" />} note={'Actual, after ' + fmtRs(K.fees) + ' in channel fees'} />
+        <Metric label="On the way" icon="arrow" tone={K.overdueTransit ? 'crit' : 'accent'} value={<CountUp value={K.transit} format="money" />} note={K.overdueTransit ? <Pill cls="crit" icon="!">{fmtRs(K.overdueTransit)} overdue</Pill> : 'From channels, normally next morning'} />
+        <Metric label="Pending at banks" icon="clock" tone="neutral" value={<CountUp value={K.pending} format="money" />} note={K.pendingN + ' transfer' + (K.pendingN === 1 ? '' : 's') + ', not counted yet'} />
+        <Metric label="Needs review" icon="alert" tone={K.open ? 'warn' : 'good'} value={<CountUp value={K.open} />} note={fmtRs(K.suspense) + ' held in suspense' + (K.claimed ? ' · ' + K.claimed + ' waiting on channels' : '') + (K.payablesN ? ' · ' + fmtRs(K.payables) + ' to pay out' : '')} />
+        <Metric label="Matched automatically" icon="link" value={<CountUp value={autoPct} format="percent" />} note={K.autoN + ' of ' + K.successN + ' channel payments'} />
+      </Metrics>
+      <nav className="seg" aria-label="Dashboard sections">
+        {(Object.entries(DASHBOARD_TABS) as [Tab, string][]).map(([k, l]) => (
           <Link key={k} href={'/console?tab=' + k} aria-current={tab === k ? 'page' : undefined} scroll={false}>
-            {l}{c !== null && <span className={'count' + (c ? '' : ' zero')}>{c}</span>}
+            {l}{k === 'queue' && <span className={'count' + (openN ? '' : ' zero')}>{openN}</span>}
           </Link>
         ))}
       </nav>
-      {tab === 'queue' && <Queue S={S} bookId={bookId} />}
-      {tab === 'pay' && <Payments S={S} sp={sp} link={link} />}
-      {tab === 'set' && <Settlements S={S} />}
-      {tab === 'jrn' && <Journal S={S} sp={sp} link={link} />}
-      {tab === 'people' && <People L={L} sp={sp} />}
-      {tab === 'intake' && <Intake L={L} sp={sp} />}
-    </>
-  );
-}
-
-function Kpi({ label, tag, val, sub }: { label: string; tag?: string; val: ReactNode; sub: ReactNode }) {
-  return (
-    <div className="kpi">
-      <div className="lbl">{label}{tag && <span className="pill neutral">{tag}</span>}</div>
-      <div className="val">{val}</div>
-      <div className="sub">{sub}</div>
+      {tab === 'queue' && (
+        <div className="c-grid">
+          <section className="panel">
+            <div className="row">
+              <h3>Money reaching the bank, per day</h3>
+              <div className="legend"><span><i className="bar" />Settled in bank (actual)</span><span><i className="projk" />Expected payments (projection)</span></div>
+            </div>
+            <CollectionsChart past={past} fc={daily} today={TODAY} />
+            <details>
+              <summary>Show as a table</summary>
+              <div className="tbl-wrap">
+                <table>
+                  <thead><tr><th>Day</th><th className="n">Amount</th><th>Kind</th></tr></thead>
+                  <tbody>
+                    {past.map(p => <tr key={'a' + p.day}><td className="nw">{dayName(p.day)} {fmtDate(p.day)}</td><td className="n">{fmtRs(p.v)}</td><td>Actual</td></tr>)}
+                    {daily.map(f => <tr key={'p' + f.day}><td className="nw">{dayName(f.day)} {fmtDate(f.day)}</td><td className="n">{fmtRs(f.low)} – {fmtRs(f.high)}</td><td>Projection</td></tr>)}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </section>
+          <section className="panel fc">
+            <span className="est-tag"><span aria-hidden="true">≈</span> Projection · not guaranteed</span>
+            <h3>Expected payments, {fmtDate(fc.from)} to {fmtDate(fc.to)}</h3>
+            <p className="fc-range"><Rs v={fc.low} /> – <Rs v={fc.high} /></p>
+            <p className="muted">Most likely around <Rs v={fc.mid} /></p>
+            <p className="fc-method">Never added to the actual totals.</p>
+          </section>
+        </div>
+      )}
+      <div>
+        {tab === 'queue' && <><h2 className="section-title">{DASHBOARD_TABS.queue}</h2><Queue S={S} bookId={bookId} /></>}
+        {tab === 'pay' && <Payments S={S} sp={sp} link={link} />}
+        {tab === 'set' && <Settlements S={S} />}
+        {tab === 'jrn' && <Journal S={S} sp={sp} link={link} />}
+        {tab === 'intake' && <Intake L={L} sp={sp} />}
+      </div>
     </div>
   );
 }
@@ -295,13 +302,19 @@ function ExCard({ S, ex, bookId }: { S: State; ex: Exception; bookId: number }) 
     const who = ex.bid ? bName(S, ex.bid) : ex.batch ? ch : tx?.ch === 'BR' ? 'the depositor' : 'the sender' + (tx?.phone ? ' (' + maskPhone(tx.phone) + ')' : '');
     title = <><Rs v={ex.amount} /> to pay back to {who}</>;
     why = <>Decided {fmtDate(ex.day)}{from?.resolution ? <> by {from.resolution.by}{from.resolution.reason ? <>: “{from.resolution.reason}”</> : null}</> : null}. Pay it out of the bank, then record the payout reference here. The ledger moves it out of refunds payable; until then it is owed.</>;
-    facts = [['From', <><Mono v={ex.from ?? ''} />{from ? ' · ' + KIND_LABEL[from.kind].toLowerCase() : ''}</>], ...(ex.tid ? [['Payment', <><Mono key="t" v={ex.tid} /> · {chn(tx?.ch)}</>] as [string, ReactNode]] : [])];
+    facts = [['From', ex.from === 'credit' ? <>The borrower’s unused credit</> : <><Mono v={ex.from ?? ''} />{from ? ' · ' + KIND_LABEL[from.kind].toLowerCase() : ''}</>], ...(ex.tid ? [['Payment', <><Mono key="t" v={ex.tid} /> · {chn(tx?.ch)}</>] as [string, ReactNode]] : [])];
     actions = (
       <DecisionForm exId={ex.id} bookId={bookId}>
         <input name="ref" maxLength={60} placeholder="Payout reference, e.g. wallet transfer ID" aria-label={'Payout reference for ' + ex.id} />
         <Btn type="paid">Record as paid out</Btn>
+        <Btn type="cancel_refund" ghost>Cancel refund (give a reason below)</Btn>
       </DecisionForm>
     );
+  } else if (ex.kind === 'status_conflict') {
+    title = <>{ch || 'A channel'} sent a message that contradicts the record{ex.amount ? <> (<Rs v={ex.amount} />)</> : null}</>;
+    why = <>{ex.reason} Nothing was posted from this message. Check with {ch || 'the channel'} which version is right before closing it.</>;
+    facts = ex.tid ? [['Transaction', <Mono key="t" v={ex.tid} />]] : [];
+    actions = <DecisionForm exId={ex.id} bookId={bookId}><Btn type="ack">Mark as checked</Btn></DecisionForm>;
   }
   const hi = ex.kind === 'borrower_report' || ex.kind === 'missing_deposit';
   const icon = ex.kind === 'borrower_report' ? '☎' : ex.kind === 'refund_payable' ? '↩' : hi ? '!' : '?';

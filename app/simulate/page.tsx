@@ -1,18 +1,35 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import Metric, { Metrics } from '@/components/Metric';
+import PageHeader from '@/components/PageHeader';
 import { AdvanceForm, BrokenForm, ClaimPaidForm, DepositForm, RepeatForm, ReverseForm, SandboxForm, SendForm, SettleForm } from '@/components/SimForms';
 import { Pill } from '@/components/ui';
 import { requireOps } from '@/lib/auth/viewer';
 import { clockFor, loadState } from '@/lib/db/store';
 import { CH, claimLeft, dayName, fmtDate, fmtRs } from '@/lib/engine';
+import { openFlash } from '@/lib/security/flash';
+import { simulatorEnabled } from '@/lib/security/settings';
+import { PAGE } from '@/lib/ui/pages';
 
 export const dynamic = 'force-dynamic';
-export const metadata: Metadata = { title: 'Channel simulator' };
+export const metadata: Metadata = { title: PAGE.simulator };
 
 export default async function SimulatePage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const sp = await searchParams;
-  const ok = typeof sp.ok === 'string' ? sp.ok.slice(0, 200) : '';
+  const ok = openFlash(sp.ok);
   await requireOps('/simulate');
+  if (!simulatorEnabled()) {
+    return (
+      <div className="page">
+        <PageHeader title={PAGE.simulator} icon="simulator" />
+        <section className="panel empty-state">
+          <h2>The simulator is turned off here</h2>
+          <p>It writes made-up payments and bank lines into the live ledger, which can’t be edited or deleted afterwards. In production it stays off unless the deployment sets SIMULATOR_ENABLED=true.</p>
+          <Link className="btn" href="/console?tab=intake">Add real payments instead</Link>
+        </section>
+      </div>
+    );
+  }
   const L = await loadState();
   const { S, book } = L;
   const withLoan = S.borrowers.filter(b => S.loanByBid.has(b.id)).map(b => ({ id: b.id, name: b.name, phone: b.phone }));
@@ -26,33 +43,34 @@ export default async function SimulatePage({ searchParams }: { searchParams: Pro
     .map(e => ({ batch: e.batch!, left: claimLeft(e), label: e.batch + ' · ' + fmtRs(claimLeft(e)) + ' still claimed' }));
 
   return (
-    <>
-      {ok && <div className="done" role="status"><Pill cls="good" icon="✓">Done</Pill><span>{ok}</span></div>}
-      <div className="kpis">
-        <div className="kpi"><div className="lbl">Date</div><div className="val">{dayName(today)} {fmtDate(today)}</div><div className="sub">{book.clockOffset ? 'Simulated, ' + book.clockOffset + ' day' + (book.clockOffset === 1 ? '' : 's') + ' ahead' : 'Today'}</div></div>
-        <div className="kpi"><div className="lbl">Borrowers with a loan</div><div className="val">{withLoan.length}</div><div className="sub">{withLoan.length ? '' : <Link href="/console?tab=people">Add a borrower and issue a loan first</Link>}</div></div>
-        <div className="kpi"><div className="lbl">Unsettled batches</div><div className="val">{open.length}</div><div className="sub" /></div>
-        <div className="kpi"><div className="lbl">Open review items</div><div className="val">{S.exceptions.filter(e => e.status === 'open').length}</div><div className="sub"><Link href="/console?tab=queue">Open the queue</Link></div></div>
-      </div>
+    <div className="page">
+      <PageHeader title={PAGE.simulator} icon="simulator" description="Create made-up payments and bank lines to see how each one is handled. They are written into this ledger for good." />
+      {ok && <div className="banner" role="status"><Pill cls="good" icon="✓">Done</Pill><span>{ok}</span></div>}
+      <Metrics>
+        <Metric label="Date" icon="clock" tone="neutral" value={dayName(today) + ' ' + fmtDate(today)} note={book.clockOffset ? 'Simulated, ' + book.clockOffset + ' day' + (book.clockOffset === 1 ? '' : 's') + ' ahead' : 'Today'} />
+        <Metric label="Borrowers with a loan" icon="users" value={withLoan.length} note={withLoan.length ? 'Can be sent a payment' : <Link href="/borrowers">Add a borrower and issue a loan first</Link>} />
+        <Metric label="Unsettled batches" icon="bank" value={open.length} note="Waiting for the bank" />
+        <Metric label="Open review items" icon="alert" tone={S.exceptions.some(e => e.status === 'open') ? 'warn' : 'good'} value={S.exceptions.filter(e => e.status === 'open').length} note={<Link href="/console?tab=queue">Open the Review Queue</Link>} />
+      </Metrics>
 
-      <section className="panel mt">
-        <h3>Sandbox scenario</h3>
+      <section className="panel">
+        <h2>Sandbox scenario</h2>
         <p className="muted">Adds four sandbox borrowers and one of every payment situation to this book, then checks each one.</p>
         <SandboxForm />
       </section>
 
-      <div className="p-grid mt">
+      <div className="p-grid">
         <section className="panel">
-          <h3>Send a payment</h3>
+          <h2>Send a payment</h2>
           <SendForm borrowers={withLoan} />
         </section>
         <div style={{ display: 'grid', gap: 14, alignContent: 'start' }}>
           <section className="panel">
-            <h3>Reverse a payment</h3>
+            <h2>Reverse a payment</h2>
             <ReverseForm payments={reversible} />
           </section>
           <section className="panel">
-            <h3>Other events</h3>
+            <h2>Other events</h2>
             <div className="form">
               <RepeatForm options={repeatable} />
               <BrokenForm />
@@ -61,14 +79,14 @@ export default async function SimulatePage({ searchParams }: { searchParams: Pro
             </div>
           </section>
           <section className="panel">
-            <h3>Move the date forward</h3>
+            <h2>Move the date forward</h2>
             <AdvanceForm />
           </section>
         </div>
       </div>
 
-      <section className="panel mt">
-        <h3>Settle a batch</h3>
+      <section className="panel">
+        <h2>Settle a batch</h2>
         {open.length ? (
           <div className="tbl-wrap">
             <table>
@@ -90,6 +108,6 @@ export default async function SimulatePage({ searchParams }: { searchParams: Pro
           </div>
         ) : <p className="muted">No batch is waiting.</p>}
       </section>
-    </>
+    </div>
   );
 }

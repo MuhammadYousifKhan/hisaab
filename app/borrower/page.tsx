@@ -9,5 +9,5 @@ export default async function BorrowerIndex() {
   if (!s) redirect('/login');
   if (s.role === 'borrower') redirect('/borrower/' + s.bid);
   const { S } = await loadView(s);
-  redirect(S.borrowers.length ? '/borrower/' + S.borrowers[0].id : '/console?tab=people&empty=1');
+  redirect(S.borrowers.length ? '/borrower/' + S.borrowers[0].id : '/borrowers?empty=1');
 }

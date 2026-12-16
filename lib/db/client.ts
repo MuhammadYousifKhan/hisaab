@@ -4,7 +4,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { drizzle as drizzlePglite, type PgliteDatabase } from 'drizzle-orm/pglite';
 import { drizzle as drizzlePg } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
-import { randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { sql } from 'drizzle-orm';
@@ -49,18 +49,16 @@ async function connect(dataDir?: string): Promise<Conn> {
     if (dir !== 'memory://') mkdirSync(dir, { recursive: true });
     const client = new PGlite(dir === 'memory://' ? undefined : dir);
     await client.waitReady;
-    conn = { db: drizzlePglite({ client, schema }), exec: async sql => { await client.exec(sql); }, kind: 'pglite', where: dir };
+    conn = { db: drizzlePglite({ client, schema }), exec: async sql => { await client.exec(sql); }, kind: 'pglite', where: dir === 'memory://' ? dir + randomUUID() : dir };
   }
   await conn.exec(DDL);
   await conn.db.insert(accounts).values(Object.entries(ACCTS).map(([code, a]) => ({ code, name: a.name, type: a.type }))).onConflictDoNothing();
   const [{ n }] = await conn.db.select({ n: sql<number>`count(*)::int` }).from(staff);
   if (!Number(n)) {
     const o = opsFromEnv();
-    let password = o.password;
+    const password = o.password;
     if (!process.env.OPS_PASSWORD && process.env.NODE_ENV === 'production') {
-      // Never ship a well-known password: production without OPS_PASSWORD gets a random one, shown once in the server log.
-      password = randomBytes(12).toString('base64url');
-      console.warn('[hisaab] First start: created staff account "' + o.username + '" with password ' + password + ' . Set OPS_PASSWORD to choose your own, and change this one.');
+      throw new Error('Set OPS_PASSWORD before production first start. Credentials are never written to logs.');
     }
     await conn.db.insert(staff).values({ username: o.username, name: o.name, passHash: await hashSecret(password) }).onConflictDoNothing();
   }

@@ -1,21 +1,24 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { Money, Pill } from '@/components/ui';
-import { loadState } from '@/lib/db/store';
+import { getConn } from '@/lib/db/client';
+import { getBook, loadState } from '@/lib/db/store';
 import { borrowerSummary, fmtDate } from '@/lib/engine';
 import type { Lang } from '@/lib/engine';
 import { parseLang } from '@/lib/i18n';
 import { readRecordCode } from '@/lib/record';
+import { PAGE } from '@/lib/ui/pages';
 
 export const dynamic = 'force-dynamic';
-export const metadata: Metadata = { title: 'Repayment record', robots: { index: false, follow: false } };
+export const metadata: Metadata = { title: PAGE.record, robots: { index: false, follow: false } };
 
 const T = {
   en: {
-    title: 'Repayment record', checked: 'Checked against the lender’s ledger', at: 'Recomputed {date}, when this page was opened',
+    title: 'Repayment Record', checked: 'Checked against the lender’s ledger', at: 'Recomputed {date}, when this page was opened',
     bad: 'This link is not valid', badLead: 'It may have been copied incompletely. Ask the borrower to share it again from their app.',
     noLoan: 'No loan has been issued to this person yet, so there is no repayment record.',
-    loan: 'Loan', loanVal: '{n} weekly installments, from {date}',
+    loan: 'Loan', loanVal: '{n} {frequency} installments, from {date}', weekly: 'weekly', monthly: 'monthly',
+    changed: 'Repayment plan changed', changedVal: '{n} time(s), moving {m} missed installment(s)',
     due: 'Installments due so far', paid: 'Paid in full', onTime: 'Paid on time', late: 'Paid late', overdue: 'Not yet paid and past due',
     streak: 'On time in a row', repaid: 'Total repaid', status: 'Status',
     sDone: 'Fully repaid', sBehind: 'Behind', sGood: 'Up to date',
@@ -25,7 +28,8 @@ const T = {
     title: 'ادائیگی کا ریکارڈ', checked: 'ادارے کے کھاتے سے جانچا گیا', at: '{date} کو، یہ صفحہ کھلنے پر دوبارہ حساب کیا گیا',
     bad: 'یہ لنک درست نہیں', badLead: 'ہو سکتا ہے یہ پورا کاپی نہ ہوا ہو۔ قرض دار سے کہیں کہ اپنی ایپ سے دوبارہ بھیجیں۔',
     noLoan: 'اس شخص کو ابھی کوئی قرض جاری نہیں ہوا، اس لیے ادائیگی کا کوئی ریکارڈ نہیں۔',
-    loan: 'قرض', loanVal: '{n} ہفتہ وار اقساط میں، {date} سے',
+    loan: 'قرض', loanVal: '{n} {frequency} اقساط میں، {date} سے', weekly: 'ہفتہ وار', monthly: 'ماہانہ',
+    changed: 'ادائیگی کا منصوبہ بدلا گیا', changedVal: '{n} بار، {m} چھوٹی ہوئی اقساط آگے منتقل ہوئیں',
     due: 'اب تک واجب اقساط', paid: 'مکمل ادا', onTime: 'وقت پر ادا', late: 'تاخیر سے ادا', overdue: 'تاریخ گزر گئی، ابھی ادا نہیں',
     streak: 'مسلسل وقت پر', repaid: 'کل واپس ادا', status: 'صورتحال',
     sDone: 'مکمل ادا ہو چکا', sBehind: 'پیچھے', sGood: 'باقاعدہ',
@@ -39,8 +43,9 @@ export default async function VerifyPage({ params, searchParams }: { params: Pro
   const { code } = await params;
   const lang = parseLang((await searchParams).lang);
   const ur = lang === 'ur';
-  const who = readRecordCode(decodeURIComponent(code));
-  const L = who ? await loadState({ bookId: who.bookId }) : null;
+  const who = readRecordCode(code);
+  // A correctly signed link to a book this database no longer has is simply not valid.
+  const L = who && (await getBook(await getConn(), who.bookId)) ? await loadState({ bookId: who.bookId }) : null;
   const ok = !!who && !!L && L.book.id === who.bookId && L.S.bById.has(who.bid);
   const langs = (
     <div className="lang" role="group" aria-label="Language">
@@ -69,7 +74,7 @@ export default async function VerifyPage({ params, searchParams }: { params: Pro
       <h3 className="mt">{name}</h3>
       {!sum.loan ? <p>{t(lang, 'noLoan')}</p> : (
         <dl className="facts verify-facts">
-          {row('loan', <><Money v={sum.loan.total} lang={lang} /> · {t(lang, 'loanVal', { n: String(sum.loan.n), date: fmtDate(sum.loan.start, lang, true) })}</>)}
+          {row('loan', <><Money v={sum.loan.total} lang={lang} /> · {t(lang, 'loanVal', { n: String(sum.loan.n), frequency: t(lang, sum.loan.terms?.frequency ?? 'weekly'), date: fmtDate(sum.loan.start, lang, true) })}</>)}
           {row('repaid', <Money v={r.repaid} lang={lang} />)}
           {row('due', <span className="num">{r.due}</span>)}
           {row('paid', <span className="num">{r.paid}</span>)}
@@ -77,6 +82,7 @@ export default async function VerifyPage({ params, searchParams }: { params: Pro
           {row('late', <span className="num">{r.late}</span>)}
           {row('overdue', <span className="num">{sum.overdue.length}</span>)}
           {row('streak', <span className="num">{r.streak}</span>)}
+          {r.restructures > 0 && row('changed', t(lang, 'changedVal', { n: String(r.restructures), m: String(r.rescheduledPastDue) }))}
           {status && row('status', <Pill cls={status[0]} icon={status[1]}>{status[2]}</Pill>)}
         </dl>
       )}

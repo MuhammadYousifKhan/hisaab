@@ -12,9 +12,10 @@ export function makeLedger(): Ledger {
     let dr = 0, cr = 0;
     for (const l of o.lines) {
       const a = l.dr || 0, c = l.cr || 0;
-      if (!Number.isInteger(a) || !Number.isInteger(c) || a < 0 || c < 0) throw new Error('Rejected: amounts must be whole, positive paisa');
+      if (!Number.isSafeInteger(a) || !Number.isSafeInteger(c) || a < 0 || c < 0 || (a > 0 && c > 0)) throw new Error('Rejected: amounts must be whole, positive paisa on one side');
       if (!ACCTS[l.acct]) throw new Error('Rejected: unknown account ' + l.acct);
       dr += a; cr += c;
+      if (!Number.isSafeInteger(dr) || !Number.isSafeInteger(cr)) throw new Error('Rejected: amount exceeds safe precision');
     }
     if (dr !== cr) throw new Error('Rejected: debits ' + fmtRs(dr) + ' do not equal credits ' + fmtRs(cr) + '. Nothing was written.');
     if (dr === 0) throw new Error('Rejected: empty entry');

@@ -51,8 +51,12 @@ export function ingestToken(): string | null {
   if (process.env.INGEST_TOKEN) return process.env.INGEST_TOKEN;
   return process.env.NODE_ENV === 'production' ? null : DEV_INGEST_TOKEN;
 }
-export function tokenOk(header: string | null): boolean {
-  const want = ingestToken();
+/**
+ * The bank feed's token. Set BANK_INGEST_TOKEN so that a payment channel holding INGEST_TOKEN can't also send bank
+ * statement lines, which are what settle its own batches.
+ */
+export const bankToken = (): string | null => process.env.BANK_INGEST_TOKEN || ingestToken();
+export function tokenOk(header: string | null, want: string | null = ingestToken()): boolean {
   const m = /^Bearer\s+(.+)$/i.exec(header ?? '');
   if (!want || !m) return false;
   const a = Buffer.from(m[1].trim()), b = Buffer.from(want);
