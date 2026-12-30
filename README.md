@@ -2,11 +2,15 @@
 
 A micro-lender's repayments arrive through JazzCash, Easypaisa, Raast and cash agents. Hisaab matches each payment to an installment and to a bank deposit, holds anything it can't match safely for review, explains every adjustment in English or Urdu, keeps confirmed money apart from projections, and proves the books balance.
 
+Built with Next.js 16, React 19, TypeScript, Drizzle ORM and PostgreSQL, with an embedded Postgres for local use.
+
 ## Run it
 
-Requires Node.js 20 or newer.
+Requires Node.js 22.12 or newer. (The app itself runs on Node.js 20.9, but the test suite needs 22.12.)
 
 ```bash
+git clone https://github.com/MuhammadYousifKhan/hisaab.git
+cd hisaab
 npm install
 npm run dev        # http://localhost:3000
 ```
@@ -18,13 +22,17 @@ No database setup is needed: by default the app runs an embedded Postgres ([PGli
 | `npm run dev` | Development server |
 | `npm run build && npm start` | Production build and server |
 | `npm test` | Test suite |
+| `npm run test:e2e` | Screen tests in Microsoft Edge |
 | `npm run typecheck` / `npm run lint` | TypeScript and ESLint |
 
 ## Configuration
 
+Nothing here is needed for local development. To change a setting, put it in a `.env.local` file in the project root, which git ignores.
+
 | Variable | Purpose | Default |
 |---|---|---|
 | `DATABASE_URL` | Hosted Postgres. Needed on Vercel, or data resets with the server. | embedded PGlite |
+| `PGLITE_DIR` | Folder for the embedded database, used when `DATABASE_URL` is not set. `memory://` keeps nothing after a restart. | `.data/pglite` |
 | `SESSION_SECRET` | Signs sign-in cookies. | fixed key in development; production requires at least 32 characters |
 | `OPS_USERNAME`, `OPS_PASSWORD`, `OPS_NAME` | The first staff account, created on first start only. | development: `sana` / `hisaab-ops`. Production first start requires `OPS_PASSWORD`; no credentials are logged. |
 | `INGEST_TOKEN` | Bearer token for the webhooks and bank-statement API. | development: `hisaab-dev-ingest-token`. Production: webhooks refuse everything until set. |
@@ -154,8 +162,8 @@ This source review and test suite are not an independent penetration test or a l
 
 ## Sending payments in
 
-- **Webhooks:** `POST /api/channels/{easypaisa|jazzcash|raast|agent}` with `Authorization: Bearer $INGEST_TOKEN`. One payload, or an array of up to 500. Answers `202` accepted, `200` repeat delivery, `422` quarantined, `401` bad token. Payload shapes are in `lib/ingest/payloads.ts`.
-- **Bank statement:** `POST /api/bank/statement` with a JSON array of `{ date, time?, amount, narration, ref?, bank_ref? }`, or upload a CSV under Dashboard › Add Payments. Only credits are taken. Re-sending a statement adds nothing. A `ref` such as `EP-SETL-2026-11-08` or `RAAST-<id>` settles that batch; `CLAIM-<batch id>` pays back that batch's shortfall; any other credit is held as a deposit with no record.
+- **Webhooks:** `POST /api/channels/{easypaisa|jazzcash|raast|agent}` with `Authorization: Bearer $INGEST_TOKEN`. One payload, or an array of up to 500. A single payload answers `202` accepted, `200` repeat delivery or `422` quarantined. An array answers `200` with a count of each and the result for every payload. Either way, `401` means a bad token, `404` an unknown channel and `400` a body that can't be read. Payload shapes are in `lib/ingest/payloads.ts`.
+- **Bank statement:** `POST /api/bank/statement` with a JSON array of up to 2,000 `{ date, time?, amount, narration, ref?, bank_ref? }` lines, or upload a CSV under Dashboard › Add Payments. Only credits are taken. Re-sending a statement adds nothing. A `ref` such as `EP-SETL-2026-11-08` or `RAAST-<id>` settles that batch; `CLAIM-<batch id>` pays back that batch's shortfall; any other credit is held as a deposit with no record.
 - **Agent file:** Dashboard › Add Payments takes the daily CSV (`receipt_no, agent_id, customer_ref, customer_name, amount, status, collected_at`).
 
 ## How it works
